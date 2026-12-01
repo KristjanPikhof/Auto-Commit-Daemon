@@ -146,7 +146,11 @@ func TestFinishControlOnReusesWorkerAndWaitsForStartup(t *testing.T) {
 			serveControlTestRPC(t, lookup.Roots.SupervisorSocketPath(), func(ctx context.Context, request supervisor.Request) (any, *supervisor.ProtocolError) {
 				switch request.Method {
 				case "status":
-					return supervisor.Status{Version: version.String(), BinaryDigest: digest, Ownership: fmt.Sprintf("user:%d", os.Getuid()), Compatibility: runtimeCompatibility(), Workers: []supervisor.WorkerStatus{{RepositoryID: lookup.Record.RepositoryID, PID: os.Getpid(), State: "running"}}}, nil
+					workerState := "running"
+					if !ready.Load() {
+						workerState = "needs_action"
+					}
+					return supervisor.Status{Version: version.String(), BinaryDigest: digest, Ownership: fmt.Sprintf("user:%d", os.Getuid()), Compatibility: runtimeCompatibility(), Workers: []supervisor.WorkerStatus{{RepositoryID: lookup.Record.RepositoryID, PID: os.Getpid(), State: workerState}}}, nil
 				case "enable_repository":
 					return map[string]any{"enabled": true}, nil
 				case "restart_repository":

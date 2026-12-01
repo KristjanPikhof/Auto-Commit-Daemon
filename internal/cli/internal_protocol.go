@@ -348,6 +348,7 @@ func runRepositoryWorkerAtRoots(ctx context.Context, errOut io.Writer, roots pat
 	workerHandler := &repositoryWorkerHandler{
 		repositoryID: repositoryID, runtimes: runtimes, wake: wakeWorker,
 		activityHints: activityHints,
+		protected:     &protected,
 	}
 	workerServerErr := make(chan error, 1)
 	go func() {
@@ -422,52 +423,6 @@ func inheritSupervisorWorkerEnvironment(ctx context.Context, roots paths.Roots, 
 		}
 	}
 	return nil
-}
-
-func waitRepositoryWorkerProtected(ctx context.Context, roots paths.Roots, repositoryID string) error {
-	registry, err := central.Load(roots)
-	if err != nil {
-		return err
-	}
-	records := make([]central.RepoRecord, 0)
-	for _, record := range registry.Repos {
-		if record.RepositoryID == repositoryID && !record.LifecycleDisabled() {
-			records = append(records, record)
-		}
-	}
-	if len(records) == 0 {
-		return fmt.Errorf("acd worker: no enabled worktrees for repository %s", repositoryID)
-	}
-	sort.Slice(records, func(i, j int) bool { return records[i].WorktreeID < records[j].WorktreeID })
-	socket := supervisor.WorkerSocketPath(roots, repositoryID)
-	for {
-		allProtected := true
-		for _, record := range records {
-			request := supervisor.Request{
-				Version: supervisor.ProtocolVersion,
-				ID:      fmt.Sprintf("worker-ready-%s-%d", record.WorktreeID, time.Now().UnixNano()),
-				Method:  "checkpoint_barrier", RepositoryID: repositoryID,
-				WorktreeID: record.WorktreeID, DeadlineMS: time.Now().Add(supervisor.CheckpointBarrierTimeout).UnixMilli(),
-			}
-			response, requestErr := supervisor.DoWorker(ctx, socket, request, supervisor.CheckpointBarrierTimeout)
-			if requestErr != nil || response.Error != nil {
-				allProtected = false
-				break
-			}
-		}
-		if allProtected {
-			return nil
-		}
-		timer := time.NewTimer(250 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
 }
 
 func validateWorkerRoots(roots paths.Roots) error {
@@ -556,6 +511,7 @@ type workerRuntime struct {
 }
 
 type repositoryWorkerHandler struct {
+	protected     *atomic.Int32
 	repositoryID  string
 	runtimes      map[string]*workerRuntime
 	wake          func(string)
@@ -570,7 +526,7 @@ func (h *repositoryWorkerHandler) HandleWorkerRequest(ctx context.Context, reque
 			}
 		}
 		return supervisor.WorkerReadiness{
-			RepositoryID: h.repositoryID, PID: os.Getpid(), Ready: true,
+			RepositoryID: h.repositoryID, PID: os.Getpid(), Ready: h.protected == nil || int(h.protected.Load()) == len(h.runtimes),
 		}, nil
 	}
 	runtime, err := h.runtime(request.WorktreeID)

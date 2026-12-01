@@ -224,10 +224,11 @@ func controlWorkerNeedsRestart(ctx context.Context, lookup controlRepoLookup) bo
 	if !ok {
 		return false
 	}
-	if worker.State == "needs_action" {
-		return true
+	ready, owned := probeControlWorker(ctx, lookup, worker)
+	if !owned {
+		return worker.State == "needs_action"
 	}
-	if !controlWorkerReady(ctx, lookup, worker) {
+	if !ready {
 		return false
 	}
 	response, err := supervisor.DoWorker(ctx, supervisor.WorkerSocketPath(lookup.Roots, lookup.Record.RepositoryID), supervisor.Request{
@@ -238,18 +239,24 @@ func controlWorkerNeedsRestart(ctx context.Context, lookup controlRepoLookup) bo
 }
 
 func controlWorkerReady(ctx context.Context, lookup controlRepoLookup, worker supervisor.WorkerStatus) bool {
+	ready, _ := probeControlWorker(ctx, lookup, worker)
+	return ready
+}
+
+func probeControlWorker(ctx context.Context, lookup controlRepoLookup, worker supervisor.WorkerStatus) (readyForWork, owned bool) {
 	if worker.PID <= 0 {
-		return false
+		return false, false
 	}
 	response, err := supervisor.DoWorker(ctx,
 		supervisor.WorkerSocketPath(lookup.Roots, lookup.Record.RepositoryID),
 		supervisor.Request{Version: supervisor.ProtocolVersion, ID: "control-worker-ready",
 			Method: "status", RepositoryID: lookup.Record.RepositoryID}, time.Second)
 	if err != nil || !response.OK || response.Error != nil || response.Version != supervisor.ProtocolVersion {
-		return false
+		return false, false
 	}
 	ready, err := decodeProductData[supervisor.WorkerReadiness](response.Data)
-	return err == nil && ready.Ready && ready.PID == worker.PID && ready.RepositoryID == worker.RepositoryID
+	owned = err == nil && ready.PID == worker.PID && ready.RepositoryID == worker.RepositoryID
+	return owned && ready.Ready, owned
 }
 
 func waitControlWorkerReady(ctx context.Context, lookup controlRepoLookup, timeout time.Duration, progress io.Writer) error {
