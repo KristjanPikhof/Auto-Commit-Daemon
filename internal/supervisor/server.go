@@ -22,6 +22,7 @@ import (
 
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/central"
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/paths"
+	"github.com/fsnotify/fsnotify"
 )
 
 type WorkerStatus struct {
@@ -174,24 +175,20 @@ func (s *Server) Run(ctx context.Context) error {
 		<-ctx.Done()
 		_ = listener.Close()
 	}()
+	// Watch the directory because registry writes replace the file atomically.
+	var events <-chan fsnotify.Event
+	var failures <-chan error
+	if watcher, err := fsnotify.NewWatcher(); err == nil {
+		defer watcher.Close()
+		if watcher.Add(s.Roots.Share) == nil {
+			events, failures = watcher.Events, watcher.Errors
+		}
+	}
 	if err := s.reconcile(ctx); err != nil {
 		return err
 	}
 	go s.monitorWorkers(ctx)
-	go func() {
-		for {
-			timer := time.NewTimer(s.nextReconcileInterval())
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-s.reconcileWake:
-				timer.Stop()
-			case <-timer.C:
-			}
-			_ = s.reconcile(ctx)
-		}
-	}()
+	go s.reconcileChanges(ctx, events, failures)
 
 	for {
 		conn, err := listener.Accept()
@@ -208,6 +205,34 @@ func (s *Server) Run(ctx context.Context) error {
 		go s.serveConnection(ctx, conn)
 	}
 	return nil
+}
+
+func (s *Server) reconcileChanges(ctx context.Context, events <-chan fsnotify.Event, failures <-chan error) {
+	timer := time.NewTimer(s.nextReconcileInterval())
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.reconcileWake:
+		case <-timer.C:
+		case event, ok := <-events:
+			if !ok {
+				events = nil
+				continue
+			}
+			if event.Name != s.Roots.RegistryPath() {
+				continue
+			}
+		case _, ok := <-failures:
+			if !ok {
+				failures = nil
+				continue
+			}
+		}
+		_ = s.reconcile(ctx)
+		timer.Reset(s.nextReconcileInterval())
+	}
 }
 
 // Keep startup admission and restart backoff moving while workers are queued.

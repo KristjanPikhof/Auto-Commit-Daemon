@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -97,4 +99,82 @@ func TestStartFromPopulatedStateReachesFirstHeartbeat(t *testing.T) {
 	if readHeartbeatTs(repo) < heartbeat {
 		t.Fatal("heartbeat regressed")
 	}
+}
+
+func TestIdleWorkerStatusAndWatchProtection(t *testing.T) {
+	requireSQLite(t)
+	repo := tempRepo(t)
+	env := append(finishLaunchctlEnv(t, withIsolatedHome(t)), "ACD_FSNOTIFY_ENABLED=true")
+	ensureCheckpointRuntime(t, env, repo, buildAcdBinary(t))
+	db := filepath.Join(repo, ".git", "acd", "state.db")
+	waitFor(t, "ready checkpoint", 10*time.Second, func() bool {
+		return sqliteScalar(t, db, "SELECT COUNT(*) FROM checkpoints WHERE phase='completed'") != "0"
+	})
+	heartbeat := readHeartbeatTs(repo)
+	if heartbeat <= 0 {
+		t.Fatal("missing startup heartbeat")
+	}
+	// Cross both the former one-second write interval and three-second stale threshold.
+	time.Sleep(3500 * time.Millisecond)
+	status := func() ExecResult { return runAcd(t, t.Context(), env, "status", "--repo", repo, "--json") }
+	checkResponsive := func(want bool) {
+		t.Helper()
+		result := status()
+		var data struct {
+			Checkpoint string `json:"checkpoint_id"`
+			Progress   struct {
+				Responsive *bool `json:"worker_responsive"`
+			} `json:"publication_progress"`
+		}
+		decodeProductEnvelopeData(t, result.Stdout, &data)
+		if (result.ExitCode == 0) != want || data.Progress.Responsive == nil || *data.Progress.Responsive != want || data.Checkpoint == "" {
+			t.Fatalf("want responsive=%v and saved checkpoint: %+v", want, result)
+		}
+	}
+	checkResponsive(true)
+	if got := readHeartbeatTs(repo); got != heartbeat {
+		t.Fatalf("idle/status changed heartbeat: %f -> %f", heartbeat, got)
+	}
+	pid, err := strconv.Atoi(sqliteScalar(t, db, "SELECT pid FROM daemon_state WHERE id=1"))
+	if err != nil || pid <= 1 {
+		t.Fatalf("invalid worker pid %d: %v", pid, err)
+	}
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	suspended := true
+	defer func() {
+		if suspended {
+			_ = syscall.Kill(pid, syscall.SIGCONT)
+		}
+	}()
+	checkResponsive(false)
+	if err := syscall.Kill(pid, syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	suspended = false
+	checkResponsive(true)
+	// Place the edit just after a completed fallback scan so the event wins
+	// even on runners where the CLI status command takes longer.
+	const covered = "SELECT value FROM daemon_meta WHERE key='protection.covered_epoch'"
+	epoch := sqliteScalar(t, db, covered)
+	waitFor(t, "fallback scan", 20*time.Second, func() bool { return sqliteScalar(t, db, covered) != epoch })
+	start := time.Now()
+	writeFile(t, filepath.Join(repo, "idle-wake.txt"), "saved by filesystem wake\n")
+	waitFor(t, "filesystem-triggered checkpoint", 5*time.Second, func() bool {
+		return sqliteScalar(t, db, "SELECT COUNT(*) FROM checkpoints WHERE reason='watch' AND coverage_complete=1 AND phase='completed'") != "0"
+	})
+	oid := sqliteScalar(t, db, "SELECT commit_oid FROM checkpoints WHERE reason='watch' AND phase='completed' ORDER BY seq DESC LIMIT 1")
+	if body := strings.TrimSpace(runGitOK(t, repo, "show", oid+":idle-wake.txt")); body != "saved by filesystem wake" {
+		t.Fatalf("checkpoint content %q", body)
+	}
+	t.Logf("unchanged heartbeat across 3.5s idle and status; watched edit verified after %s", time.Since(start))
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "replacement after child exit", 10*time.Second, func() bool {
+		// SQLite may briefly be busy while the new owner opens the database.
+		next, err := strconv.Atoi(readDaemonStateScalar(repo, "SELECT pid FROM daemon_state WHERE id=1"))
+		return err == nil && next > 1 && next != pid && status().ExitCode == 0
+	})
 }

@@ -18,6 +18,9 @@
 
 ### Changed
 
+- Idle workers no longer write a heartbeat every second. Status checks the
+  worker directly, and the supervisor watches for registry changes and exits.
+
 - Repeated launches share a supervisor and one worker per Git common directory.
   On macOS, setup checks that old workers have exited before replacing them.
 
