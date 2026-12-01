@@ -1,7 +1,6 @@
 package git
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha1"
@@ -63,72 +62,6 @@ func (h BlobHasher) BlobOID(content []byte) (string, error) {
 	_, _ = digest.Write([]byte{0})
 	_, _ = digest.Write(content)
 	return hex.EncodeToString(digest.Sum(nil)), nil
-}
-
-// EnsureBlobObjectsDurable proves every supplied blob exists with the exact
-// type, writing and fsyncing only objects Git does not already have. A normal
-// checkpoint scan mostly reuses blobs already retained by HEAD or the index,
-// so one bounded batch reread replaces thousands of per-file subprocesses.
-func EnsureBlobObjectsDurable(ctx context.Context, repoDir string, blobs []DurableBlob) error {
-	unique := make([]DurableBlob, 0, len(blobs))
-	seen := make(map[string]struct{}, len(blobs))
-	for _, blob := range blobs {
-		if blob.OID == "" {
-			return errors.New("git: durable blob has an empty object ID")
-		}
-		if _, ok := seen[blob.OID]; ok {
-			continue
-		}
-		seen[blob.OID] = struct{}{}
-		unique = append(unique, blob)
-	}
-	if len(unique) == 0 {
-		return nil
-	}
-
-	var input bytes.Buffer
-	for _, blob := range unique {
-		input.WriteString(blob.OID)
-		input.WriteByte('\n')
-	}
-	out, err := Run(ctx, RunOpts{
-		Dir: repoDir, Stdin: &input, Timeout: DefaultReadTimeout,
-	}, "cat-file", "--batch-check=%(objectname) %(objecttype)")
-	if err != nil {
-		return fmt.Errorf("git: batch reread durable blobs: %w", err)
-	}
-
-	scanner := bufio.NewScanner(bytes.NewReader(out))
-	for index, blob := range unique {
-		if !scanner.Scan() {
-			if scanErr := scanner.Err(); scanErr != nil {
-				return fmt.Errorf("git: batch reread durable blobs: %w", scanErr)
-			}
-			return fmt.Errorf("git: batch reread durable blobs returned %d of %d rows", index, len(unique))
-		}
-		fields := strings.Fields(scanner.Text())
-		if len(fields) != 2 || fields[0] != blob.OID {
-			return errors.New("git: malformed durable blob batch response")
-		}
-		switch fields[1] {
-		case "blob":
-			continue
-		case "missing":
-			written, writeErr := HashObjectStdinDurable(ctx, repoDir, blob.Content)
-			if writeErr != nil {
-				return writeErr
-			}
-			if written != blob.OID {
-				return fmt.Errorf("git: durable blob wrote %s, want %s", written, blob.OID)
-			}
-		default:
-			return fmt.Errorf("git: durable object %s has type %s, want blob", blob.OID, fields[1])
-		}
-	}
-	if scanner.Scan() {
-		return errors.New("git: durable blob batch returned extra rows")
-	}
-	return scanner.Err()
 }
 
 // DurabilitySupport validates the Git configuration knobs ACD relies on for

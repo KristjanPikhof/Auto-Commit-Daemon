@@ -3,7 +3,9 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -43,6 +45,60 @@ func newCaptureFixture(t *testing.T) *captureFixture {
 		},
 		ig:      ig,
 		matcher: state.NewSensitiveMatcher(),
+	}
+}
+
+func TestDurableScanUsesOneVerifierAndRequiresCleanExit(t *testing.T) {
+	f := newCaptureFixture(t)
+	for i := range durableBlobBatchCount*2 + 1 {
+		finishWrite(t, f.dir, fmt.Sprintf("file%d", i), "shared contents")
+	}
+	bin := t.TempDir()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(bin, "real"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realGit, filepath.Join(bin, "real", "git")); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := `#!/bin/sh
+if [ "$1" = cat-file ] && [ "$2" = '--batch-check=%(objectname) %(objecttype)' ]; then
+  echo reader >> .git/reader-starts
+  if [ -f .git/fail-reader ]; then
+    "${0%/*}/real/git" "$@" || exit 1
+    exit 7
+  fi
+fi
+exec "${0%/*}/real/git" "$@"
+`
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(wrapper), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	store := checkpointpkg.Store{DB: f.db}
+	opts := CaptureOpts{IgnoreChecker: f.ig, CheckpointStore: &store}
+	first, err := ProtectWorktree(t.Context(), f.dir, f.db, f.cctx, opts)
+	if err != nil || !first.Protected {
+		t.Fatalf("first scan protected=%t err=%v", first.Protected, err)
+	}
+	count, err := os.ReadFile(filepath.Join(f.gitDir, "reader-starts"))
+	if err != nil || string(count) != "reader\n" {
+		t.Fatalf("expected one Git reader for three chunks, got %q: %v", count, err)
+	}
+	if err := os.WriteFile(filepath.Join(f.gitDir, "fail-reader"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	finishWrite(t, f.dir, "later", "new content")
+	if _, err := ProtectWorktree(t.Context(), f.dir, f.db, f.cctx, opts); err == nil {
+		t.Fatal("failed reader proved fresh coverage")
+	}
+	complete, _, err := state.MetaGet(t.Context(), f.db, MetaKeyProtectionComplete)
+	cp := finishProtectionLatest(t, f)
+	if err != nil || complete != "false" || cp == nil || cp.ID != first.CheckpointID {
+		t.Fatalf("failed scan changed checkpoint or coverage: %s %v %v", complete, cp, err)
 	}
 }
 
