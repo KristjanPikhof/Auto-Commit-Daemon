@@ -86,27 +86,29 @@ type Server struct {
 	// so they keep the invoking session's repository access.
 	LaunchdWorkers bool
 
-	mu          sync.Mutex
-	workers     map[string]*workerProcess
-	maintenance map[string]MaintenanceLease
-	closing     bool
-	cancel      context.CancelFunc
-	workerCtx   context.Context
-	command     func(context.Context, string, ...string) ([]byte, error)
+	mu            sync.Mutex
+	workers       map[string]*workerProcess
+	maintenance   map[string]MaintenanceLease
+	closing       bool
+	cancel        context.CancelFunc
+	workerCtx     context.Context
+	reconcileWake chan struct{}
+	command       func(context.Context, string, ...string) ([]byte, error)
 }
 
 type workerProcess struct {
-	id             string
-	cmd            *exec.Cmd
-	started        time.Time
-	restarts       int
-	nextStart      time.Time
-	lastError      string
-	intentional    bool
-	signature      string
-	desired        string
-	ownedElsewhere bool
-	launchd        bool
+	id              string
+	cmd             *exec.Cmd
+	started         time.Time
+	restarts        int
+	nextStart       time.Time
+	lastError       string
+	intentional     bool
+	signature       string
+	desired         string
+	ownedElsewhere  bool
+	unresponsivePID int
+	launchd         bool
 }
 
 const WorkerOwnedExit = 75
@@ -129,6 +131,7 @@ func (s *Server) Run(ctx context.Context) error {
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
 	s.mu.Lock()
+	s.reconcileWake = make(chan struct{}, 1)
 	s.cancel = runCancel
 	s.workerCtx = runCtx
 	s.mu.Unlock()
@@ -174,16 +177,19 @@ func (s *Server) Run(ctx context.Context) error {
 	if err := s.reconcile(ctx); err != nil {
 		return err
 	}
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+	go s.monitorWorkers(ctx)
 	go func() {
 		for {
+			timer := time.NewTimer(s.nextReconcileInterval())
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-ticker.C:
-				_ = s.reconcile(ctx)
+			case <-s.reconcileWake:
+				timer.Stop()
+			case <-timer.C:
 			}
+			_ = s.reconcile(ctx)
 		}
 	}()
 
@@ -202,6 +208,59 @@ func (s *Server) Run(ctx context.Context) error {
 		go s.serveConnection(ctx, conn)
 	}
 	return nil
+}
+
+// Keep startup admission and restart backoff moving while workers are queued.
+func (s *Server) nextReconcileInterval() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, worker := range s.workers {
+		if worker.intentional || (worker.cmd == nil && !worker.launchd && !worker.ownedElsewhere) {
+			return 2 * time.Second
+		}
+	}
+	return time.Minute
+}
+
+func (s *Server) wakeReconcile() {
+	select {
+	case s.reconcileWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) monitorWorkers(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.checkWorkerSockets(ctx)
+		}
+	}
+}
+
+func (s *Server) checkWorkerSockets(ctx context.Context) {
+	for _, owner := range s.status().Workers {
+		if ctx.Err() != nil {
+			return
+		}
+		if owner.State != "running" && owner.State != "unresponsive" {
+			continue
+		}
+		_, responsive := ProbeWorker(ctx, s.Roots, owner.RepositoryID, owner.PID)
+		s.mu.Lock()
+		if worker := s.workers[owner.RepositoryID]; worker != nil {
+			if responsive {
+				worker.unresponsivePID = 0
+			} else {
+				worker.unresponsivePID = owner.PID
+			}
+		}
+		s.mu.Unlock()
+	}
 }
 
 // Keep this inode in place across owners. The socket may disappear while its
@@ -305,7 +364,11 @@ func (s *Server) handle(ctx context.Context, request Request) (any, *ProtocolErr
 	if s.Handler == nil {
 		return nil, &ProtocolError{Code: "not_supported", Message: "request is not supported by this supervisor", Retryable: false}
 	}
-	return s.Handler.HandleSupervisorRequest(ctx, request)
+	data, failure := s.Handler.HandleSupervisorRequest(ctx, request)
+	if failure == nil && (request.Method == "enable_repository" || request.Method == "disable_repository") {
+		s.wakeReconcile()
+	}
+	return data, failure
 }
 
 func (s *Server) restartRepository(ctx context.Context, repositoryID string) (any, *ProtocolError) {
@@ -451,6 +514,10 @@ func (s *Server) status() Status {
 		} else if worker.cmd != nil && worker.cmd.Process != nil {
 			item.PID = worker.cmd.Process.Pid
 			item.State = "starting"
+		}
+		if item.State == "running" && item.PID > 0 && item.PID == worker.unresponsivePID {
+			item.State = "unresponsive"
+			item.LastError = "worker did not answer its last socket health check"
 		}
 		if active && item.State == "starting" &&
 			!workerHoldsStartupAdmission(
@@ -684,6 +751,8 @@ func (s *Server) startWorkerLocked(ctx context.Context, worker *workerProcess) {
 			return
 		}
 		current.cmd = nil
+		current.unresponsivePID = 0
+		s.wakeReconcile()
 		if current.intentional || s.closing {
 			current.intentional = false
 			return

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/paths"
 )
 
 type clientWorkerHandlerFunc func(context.Context, Request) (any, *ProtocolError)
@@ -152,5 +154,53 @@ func TestClientCancellationInterruptsBlockedResponse(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("client cancellation did not interrupt blocked response")
+	}
+}
+
+func TestSupervisorReportsUnresponsiveOwnerWithoutReplacingIt(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "acd-health-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	roots := paths.Roots{State: dir}
+	const id = "0123456789abcdef"
+	pid := os.Getpid()
+	worker := &workerProcess{id: id, launchd: true}
+	s := Server{Roots: roots, workers: map[string]*workerProcess{id: worker}}
+	if err := WriteWorkerRuntimeStatus(roots, WorkerRuntimeStatus{RepositoryID: id, PID: pid, State: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	socket := WorkerSocketPath(roots, id)
+	if s.nextReconcileInterval() != time.Minute {
+		t.Fatal("idle registry still reconciles on startup schedule")
+	}
+	for _, step := range []struct {
+		replyPID int
+		want     string
+	}{{pid + 1, "unresponsive"}, {pid, "running"}} {
+		listener, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			serveWorkerConnection(t.Context(), conn, clientWorkerHandlerFunc(func(context.Context, Request) (any, *ProtocolError) {
+				return WorkerReadiness{PID: step.replyPID, RepositoryID: id, Ready: true}, nil
+			}))
+		}()
+		s.checkWorkerSockets(t.Context())
+		listener.Close()
+		<-done
+		got := s.status().Workers[0]
+		if got.State != step.want || got.PID != pid || got.Restarts != 0 {
+			t.Fatalf("owner after probe: %+v", got)
+		}
 	}
 }
