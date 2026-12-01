@@ -451,9 +451,7 @@ func TestApplyFencesSessionRestartsThroughMigration(t *testing.T) {
 		Executor: &recordingExecutor{},
 		Quiesce: func(context.Context) error {
 			quiesceCalls++
-			if quiesceCalls != 2 {
-				return nil
-			}
+
 			probeCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 			defer cancel()
 			lock, lockErr := supervisor.AcquireSessionLifecycleLock(probeCtx, roots)
@@ -472,8 +470,8 @@ func TestApplyFencesSessionRestartsThroughMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if quiesceCalls != 2 {
-		t.Fatalf("quiesce calls=%d want=2", quiesceCalls)
+	if quiesceCalls != 1 {
+		t.Fatalf("quiesce calls=%d want=1", quiesceCalls)
 	}
 }
 

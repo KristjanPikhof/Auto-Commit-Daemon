@@ -18,6 +18,9 @@
 
 ### Changed
 
+- Repeated launches share a supervisor and one worker per Git common directory.
+  On macOS, setup checks that old workers have exited before replacing them.
+
 - Measure parallel subtests in shard timings and refresh the recorded workloads
   so long tests no longer appear to take almost no time.
 - Correct finish integration fixtures, wait for checkpoint contents during
