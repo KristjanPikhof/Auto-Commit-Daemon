@@ -93,6 +93,9 @@ type CaptureOpts struct {
 	// Both observed HEAD and every stage of the user's index supply exclusions.
 	SubmodulePaths map[string]bool
 	Trace          acdtrace.Logger
+
+	// Supplied by the watch loop to remember exclusions from a complete scan.
+	completedExclusions *map[string]skippedPresent
 }
 
 // resolveMaxFileBytes consults EnvMaxFileBytes, falls back to default.
@@ -193,6 +196,9 @@ func ProtectWorktree(ctx context.Context, repoRoot string, db *state.DB, cctx Ca
 	}
 	if summary.Partial {
 		return summary, partialCaptureError(summary)
+	}
+	if opts.completedExclusions != nil {
+		*opts.completedExclusions = protected
 	}
 	return summary, nil
 }

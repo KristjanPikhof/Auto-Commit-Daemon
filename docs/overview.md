@@ -26,6 +26,10 @@ directory. One worker owns each group under the daemon lock. Linked worktrees
 have separate identities, checkpoints, and settings. PID files and heartbeats
 support diagnosis; they do not replace the ownership lock.
 
+Workers group ordinary file writes before scanning. They can skip a group when
+every file was excluded by the last complete scan and Git still ignores it.
+File creation, deletion, renames, and ignore-rule changes wake protection.
+
 Idle workers wait for file changes. A fallback scan backs off to once every
 two minutes. `acd status` asks the worker directly whether it responds. Reading
 status leaves the checkpoint and heartbeat timestamps alone. The supervisor

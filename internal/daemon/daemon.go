@@ -136,13 +136,19 @@ func Run(ctx context.Context, opts Options) error {
 	}()
 	defer func() { cancelRun(); <-shutdownJoined }()
 	var fsWake <-chan struct{}
+	var writes chan map[string]struct{}
+	var exclusions map[string]skippedPresent
+	var completedExclusions *map[string]skippedPresent
 	if opts.FsnotifyEnabled {
 		ch := make(chan struct{}, 1)
 		fsWake = ch
+		writes = make(chan map[string]struct{}, 1)
+		completedExclusions = &exclusions
 		watcher, err := NewFsnotifyWatcher(FsnotifyOptions{
 			RepoPath: opts.RepoPath, GitDir: opts.GitDir, IgnoreChecker: checker,
 			Sensitive: opts.SensitiveMatcher, SafeIgnore: opts.SafeIgnoreMatcher,
 			Debounce: opts.FsnotifyDebounce, MaxWatches: opts.FsnotifyMaxWatches, Logger: logger,
+			writeBatches: writes,
 			WakeFn: func() {
 				select {
 				case ch <- struct{}{}:
@@ -191,6 +197,7 @@ func Run(ctx context.Context, opts Options) error {
 	var submoduleHead string
 	var submodules map[string]bool
 	protect := func(passCtx context.Context, reason string, maintain bool) (CaptureSummary, error) {
+		exclusions = nil
 		if opts.OperationGate != nil {
 			opts.OperationGate.RLock()
 			defer opts.OperationGate.RUnlock()
@@ -230,7 +237,7 @@ func Run(ctx context.Context, opts Options) error {
 		sum, captureErr := ProtectWorktree(passCtx, opts.RepoPath, opts.DB, CaptureContext{BranchRef: branch, BaseHead: head}, CaptureOpts{
 			IgnoreChecker: checker, SensitiveMatcher: opts.SensitiveMatcher, SafeIgnoreMatcher: opts.SafeIgnoreMatcher,
 			SubmodulePaths: paths, Trace: tracer, MaxFileBytes: opts.MaxFileBytes, CheckpointStore: &store, WorktreeID: checkpointpkg.WorktreeID(opts.RepoPath),
-			ObservationEpoch: epoch, CheckpointReason: reason,
+			ObservationEpoch: epoch, CheckpointReason: reason, completedExclusions: completedExclusions,
 		})
 		if maintain && now().Unix() >= maintenance.NextAttemptTS {
 			var maintenanceErr error
@@ -330,22 +337,30 @@ func Run(ctx context.Context, opts Options) error {
 			}
 			timer := time.NewTimer(delay)
 			reason = state.CheckpointReasonPoll
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-shutdown:
-				timer.Stop()
-				return
-			case <-wake:
-				timer.Stop()
-				delay = opts.Scheduler.Reset()
-				reason = state.CheckpointReasonHint
-			case <-fsWake:
-				timer.Stop()
-				delay = opts.Scheduler.Reset()
-				reason = state.CheckpointReasonWatch
-			case <-timer.C:
+			for {
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-shutdown:
+					timer.Stop()
+					return
+				case <-wake:
+					reason = state.CheckpointReasonHint
+				case <-fsWake:
+					reason = state.CheckpointReasonWatch
+				case batch := <-writes:
+					if ignoredWriteBatch(ctx, opts.RepoPath, batch, exclusions) {
+						continue
+					}
+					reason = state.CheckpointReasonWatch
+				case <-timer.C:
+				}
+				if reason != state.CheckpointReasonPoll {
+					timer.Stop()
+					delay = opts.Scheduler.Reset()
+				}
+				break
 			}
 		}
 	}()
@@ -366,6 +381,42 @@ func Run(ctx context.Context, opts Options) error {
 	recordHealth(stampCtx, stopSum, stopErr, time.Time{})
 	heartbeat(stampCtx, "stopped", note)
 	return stopErr
+}
+
+// A prior complete scan must have excluded every leaf. Ask Git once for the
+// batch with a fresh index and rules: a previously ignored file can now
+// be force-added, or a global exclude can change outside the watched tree.
+func ignoredWriteBatch(ctx context.Context, repo string, batch map[string]struct{}, exclusions map[string]skippedPresent) bool {
+	paths := make([]string, 0, len(batch))
+	for path := range batch {
+		rel, err := filepath.Rel(repo, path)
+		if err != nil || !filepath.IsLocal(rel) {
+			return false
+		}
+		rel = filepath.ToSlash(rel)
+		if exclusions[rel] != (skippedPresent{Reason: "gitignore"}) {
+			return false
+		}
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+		paths = append(paths, "./"+rel)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, MaxDebounceTail)
+	defer cancel()
+	check := git.NewIgnoreChecker(repo)
+	defer check.Close()
+	ignored, err := check.Check(probeCtx, paths)
+	if err != nil || len(ignored) != len(paths) {
+		return false
+	}
+	for _, skip := range ignored {
+		if !skip {
+			return false
+		}
+	}
+	return len(paths) > 0
 }
 
 // observeProtectionHead records the literal attachment, including unborn and

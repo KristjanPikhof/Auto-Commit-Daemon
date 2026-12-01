@@ -18,6 +18,9 @@
 
 ### Changed
 
+- Repeated writes to Git-ignored files no longer trigger full protection scans.
+  Edits to tracked files still wake the worker even if an ignore rule matches.
+
 - Idle workers no longer write a heartbeat every second. Status checks the
   worker directly, and the supervisor watches for registry changes and exits.
 

@@ -8,9 +8,8 @@
 // and registers an fsnotify watch per directory. If the platform watch
 // budget would be exceeded, it falls back to poll-only mode immediately
 // and records the reason on `daemon_meta`. While running, it coalesces
-// bursts of events into a leading-edge wake plus a trailing-edge debounce
-// (default 100ms) with a hard tail clamp (500ms) so a continuous
-// auto-formatter cannot starve the wake. Directory creates seen on the
+// ordinary writes into batches after 100ms of quiet or 500ms of continuous
+// activity. Structural and uncertain changes also wake protection immediately. Directory creates seen on the
 // dispatch goroutine are handed off to a sibling worker that performs
 // the recursive re-walk; the dispatch goroutine itself never blocks on
 // IgnoreChecker round-trips so fsnotify Events do not back up. New
@@ -27,6 +26,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -129,6 +129,7 @@ type FsnotifyOptions struct {
 	Debounce      time.Duration
 	MaxWatches    int
 	WakeFn        func()
+	writeBatches  chan map[string]struct{}
 	Logger        *slog.Logger
 	DiagnosticsFn func(WatcherDiagnostics)
 }
@@ -682,65 +683,37 @@ func (w *FsnotifyWatcher) dispatch(ctx context.Context) {
 		return
 	}
 
-	// Trailing-edge debounce + tail clamp. Wakes go out via WakeFn:
-	//   - Leading edge: the first event after a quiet window fires WakeFn
-	//     immediately so consumers see activity without waiting.
-	//   - Trailing edge: the debounce timer collapses bursts into a
-	//     final wake N ms after the last event.
-	//   - Tail clamp: a separate timer (MaxDebounceTail) caps the maximum
-	//     interval between wakes under continuous events. Without this,
-	//     a tool that fires faster than `debounce` (auto-formatters,
-	//     hot reloaders) would keep resetting the trailing timer and
-	//     starve WakeFn forever.
-	var (
-		debounceTimer *time.Timer
-		debounceC     <-chan time.Time
-		tailTimer     *time.Timer
-		tailC         <-chan time.Time
-		// burstActive is true between the first event of a burst and the
-		// next quiet window; it gates the leading-edge wake.
-		burstActive bool
-	)
-	stopTimer := func(t *time.Timer) {
-		if t == nil {
-			return
-		}
-		if !t.Stop() {
+	// Flush after quiet, or at the hard deadline during continuous writes.
+	// Structural events also wake protection at the beginning of their burst.
+	debounce := time.NewTimer(w.debounce)
+	debounce.Stop()
+	defer debounce.Stop()
+	tail := time.NewTimer(MaxDebounceTail)
+	tail.Stop()
+	defer tail.Stop()
+	tailArmed := false
+	writes := make(map[string]struct{})
+	fullWake := false
+	flush := func() {
+		if fullWake {
+			w.wake()
+		} else if len(writes) > 0 {
+			// A full scan may still be running. Merge its pending writes
+			// rather than queueing another full scan for the same noisy file.
 			select {
-			case <-t.C:
+			case queued := <-w.opts.writeBatches:
+				maps.Copy(writes, queued)
 			default:
 			}
+			if len(writes) > ignoreCheckBatchSize {
+				w.wake()
+			} else {
+				w.opts.writeBatches <- writes // Dispatch is the channel's only sender.
+				writes = make(map[string]struct{})
+			}
 		}
-	}
-	resetDebounce := func() {
-		if debounceTimer == nil {
-			debounceTimer = time.NewTimer(w.debounce)
-		} else {
-			stopTimer(debounceTimer)
-			debounceTimer.Reset(w.debounce)
-		}
-		debounceC = debounceTimer.C
-	}
-	armTail := func() {
-		if tailTimer == nil {
-			tailTimer = time.NewTimer(MaxDebounceTail)
-		} else {
-			// Already armed: do not reset. The tail clamp must fire on
-			// its OWN schedule independent of new events; that's the
-			// whole point of the clamp.
-			return
-		}
-		tailC = tailTimer.C
-	}
-	stopTail := func() {
-		stopTimer(tailTimer)
-		tailC = nil
-	}
-	stopAll := func() {
-		stopTimer(debounceTimer)
-		debounceC = nil
-		stopTail()
-		burstActive = false
+		clear(writes)
+		fullWake = false
 	}
 
 	consecutiveErrors := 0
@@ -748,59 +721,53 @@ func (w *FsnotifyWatcher) dispatch(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			stopAll()
 			return
 		case <-w.stopCh:
-			stopAll()
 			return
 		case ev, ok := <-fsw.Events:
 			if !ok {
-				stopAll()
 				return
 			}
 			consecutiveErrors = 0
 			w.handleEvent(ev)
 
-			// Leading-edge wake fires the moment we exit a quiet window.
-			if !burstActive {
-				burstActive = true
-				w.wake()
-				armTail()
+			// Only plain writes can wait for batched classification. Keep structural
+			// changes, ignore rules and overflow on the full protection path.
+			if !fullWake {
+				if w.opts.writeBatches != nil && ev.Op == fsnotify.Write && filepath.Base(ev.Name) != ".gitignore" && len(writes) < ignoreCheckBatchSize {
+					writes[ev.Name] = struct{}{}
+				} else {
+					fullWake = true
+					w.wake()
+				}
 			}
-			resetDebounce()
+			if !tailArmed {
+				tail.Reset(MaxDebounceTail)
+				tailArmed = true
+			}
+			debounce.Reset(w.debounce)
 		case err, ok := <-fsw.Errors:
 			if !ok {
-				stopAll()
 				return
 			}
 			w.mu.Lock()
 			w.droppedEvents++
 			w.mu.Unlock()
 			consecutiveErrors++
+			w.wake()
 			w.logger.Warn("fsnotify error", "err", err.Error(), "streak", consecutiveErrors)
 			if consecutiveErrors >= MaxConsecutiveErrors {
 				w.fallbackToPoll(FallbackErrorsExceeded,
 					"File change notifications are unavailable; periodic scans will continue.\nDetails: fsnotify error streak exceeded; running poll-only")
-				stopAll()
 				return
 			}
-		case <-debounceC:
-			debounceC = nil
-			// Trailing-edge wake. End-of-burst cleanup: the next event
-			// will start a fresh burst (and re-fire the leading-edge
-			// wake), and the tail clamp is no longer needed.
-			stopTail()
-			burstActive = false
-			w.wake()
-		case <-tailC:
-			tailC = nil
-			tailTimer = nil
-			// Hard tail clamp expired during a continuous event stream.
-			// Fire WakeFn so consumers see activity even though no quiet
-			// window ever materialized. Re-arm tail so the next clamp
-			// is honored if the stream keeps going.
-			w.wake()
-			armTail()
+		case <-debounce.C:
+			tail.Stop()
+			tailArmed = false
+			flush()
+		case <-tail.C:
+			tailArmed = false
+			flush()
 		}
 	}
 }
