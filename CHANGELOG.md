@@ -18,8 +18,10 @@
 
 ### Changed
 
-- Repeated writes to Git-ignored files no longer trigger full protection scans.
-  Edits to tracked files still wake the worker even if an ignore rule matches.
+- ACD batches writes to existing files. It skips a full scan when every file
+  in the batch was excluded by the last scan and Git still ignores it.
+  Edits to tracked files still trigger a scan, as do file creation, deletion,
+  renames, and permission changes.
 
 - Idle workers no longer write a heartbeat every second. Status checks the
   worker directly, and the supervisor watches for registry changes and exits.
