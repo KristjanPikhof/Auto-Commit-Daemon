@@ -309,11 +309,12 @@ func ApplyCompatibleRuntime(ctx context.Context, roots paths.Roots, options Runt
 	if err := journal.Advance(ctx, opID, "checkpointed", "", false); err != nil {
 		return false, err
 	}
-	if err := shutdownSupervisor(ctx, roots); err != nil {
-		return false, rollback(err)
-	}
-	if err := waitForSupervisorStopped(ctx, roots.SupervisorSocketPath()); err != nil {
-		return false, rollback(err)
+	stopCtx, stopCancel := context.WithTimeout(ctx, supervisor.CheckpointBarrierTimeout)
+	err = stopRuntimeForUpgrade(stopCtx, roots, registry, status)
+	stopCancel()
+	if err != nil {
+		_ = journal.Advance(context.Background(), opID, "needs_attention", "runtime shutdown could not be proved", true)
+		return false, err
 	}
 	stateBackups, err = backupCompatibleRuntimeState(ctx, registry, backupRoot,
 		options.Compatibility.StateSchemaVersion)
@@ -693,22 +694,6 @@ WHERE key IN (
 		return fmt.Errorf("Checkpoint %s is %s.", checkpointID, phase)
 	}
 	return nil
-}
-
-func waitForSupervisorStopped(ctx context.Context, path string) error {
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		_, err := os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
 }
 
 func runtimeUpgradeDigest(status supervisor.Status, sourceDigest string, plans []integrationpkg.Plan) string {
