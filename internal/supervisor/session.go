@@ -65,6 +65,15 @@ func ensureSessionForOwner(ctx context.Context, roots paths.Roots, binary, logPa
 	if err := owner.Close(); err != nil {
 		return err
 	}
+	if runtime.GOOS == "darwin" && binary == roots.ManagedBinaryPath() {
+		processes, err := RuntimeProcesses(ctx, roots)
+		if err != nil {
+			return err
+		}
+		if len(processes) != 0 {
+			return errors.New("supervisor control socket unavailable while managed processes remain; run acd setup to review the runtime handoff")
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
 		return fmt.Errorf("supervisor: create log directory: %w", err)
 	}
@@ -232,4 +241,12 @@ func releaseSessionStartLock(file *os.File) {
 	}
 	_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
 	_ = file.Close()
+}
+
+// RuntimeProcess identifies a managed macOS session process across PID reuse.
+type RuntimeProcess struct {
+	PID, Parent  int
+	Start        int64
+	IDVersion    uint32
+	RepositoryID string
 }
