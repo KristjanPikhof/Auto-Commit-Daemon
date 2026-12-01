@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/central"
+	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/daemon"
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/state"
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/testutil"
 )
@@ -325,5 +326,18 @@ func TestGC_Idempotent(t *testing.T) {
 	}
 	if len(reg.Repos) != 0 {
 		t.Fatalf("registry has %d entries after gc, want 0", len(reg.Repos))
+	}
+}
+
+func TestGCKeepsRecentlyScanningWorkerWithOldHeartbeat(t *testing.T) {
+	repo, path, db := makeRepoStateDB(t)
+	if err := state.SaveDaemonState(t.Context(), db, state.DaemonState{PID: 0x7fffffff, Mode: "running", HeartbeatTS: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.MetaSet(t.Context(), db, daemon.MetaKeyProtectionObservationEpoch, "2"); err != nil {
+		t.Fatal(err)
+	}
+	if reason, drop := gcReason(t.Context(), central.RepoRecord{Path: repo, StateDB: path}, time.Now()); drop {
+		t.Fatalf("recent worker pruned: %s", reason)
 	}
 }
