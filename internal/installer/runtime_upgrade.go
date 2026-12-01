@@ -285,8 +285,21 @@ func ApplyCompatibleRuntime(ctx context.Context, roots paths.Roots, options Runt
 			locked = true
 		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		shutdownErr := shutdownSupervisor(shutdownCtx, roots)
+		processes, shutdownErr := supervisor.RuntimeProcesses(shutdownCtx, roots)
+		if shutdownErr == nil && len(processes) > 0 {
+			status, _ := runtimeStatus(shutdownCtx, roots)
+			if status.PID != 0 {
+				shutdownErr = checkpointUpgradeRepositories(shutdownCtx, roots, registry)
+			}
+			if shutdownErr == nil {
+				shutdownErr = stopRuntimeForUpgrade(shutdownCtx, roots, registry, status)
+			}
+		}
 		cancel()
+		if shutdownErr != nil {
+			_ = journal.Advance(context.Background(), opID, "needs_attention", "runtime rollback could not prove shutdown", true)
+			return errors.Join(cause, shutdownErr)
+		}
 		stateErr := migration.Rollback(stateBackups)
 		fileErr := restoreFiles(backups)
 		if locked {
@@ -294,12 +307,12 @@ func ApplyCompatibleRuntime(ctx context.Context, roots paths.Roots, options Runt
 			locked = false
 		}
 		restartErr := supervisor.EnsureSession(context.Background(), roots, roots.ManagedBinaryPath(), roots.SupervisorLogPath())
-		if shutdownErr != nil || stateErr != nil || fileErr != nil || restartErr != nil {
+		if stateErr != nil || fileErr != nil || restartErr != nil {
 			_ = journal.Advance(context.Background(), opID, "needs_attention", "compatible runtime rollback incomplete", true)
 		} else {
 			_ = journal.Advance(context.Background(), opID, "rolled_back", cause.Error(), true)
 		}
-		return errors.Join(cause, shutdownErr, stateErr, fileErr, restartErr)
+		return errors.Join(cause, stateErr, fileErr, restartErr)
 	}
 
 	if err := checkpointUpgradeRepositories(ctx, roots, registry); err != nil {
