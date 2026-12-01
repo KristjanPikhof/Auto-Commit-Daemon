@@ -283,7 +283,7 @@ func Run(ctx context.Context, opts Options) error {
 	var lastDay, previousCheckpoint string
 	delay := opts.Scheduler.Reset()
 	reason := state.CheckpointReasonPoll
-	runWithProgressHeartbeat(ctx, progressHeartbeatInterval(opts), func() { heartbeat(ctx, "running", "checkpoint protection active") }, func() {
+	func() {
 		for {
 			select {
 			case <-ctx.Done():
@@ -292,7 +292,11 @@ func Run(ctx context.Context, opts Options) error {
 				return
 			default:
 			}
-			sum, err := protect(ctx, reason, true)
+			var sum CaptureSummary
+			var err error
+			runWithProgressHeartbeat(ctx, progressHeartbeatInterval(opts), func() { heartbeat(ctx, "running", "checkpoint protection active") }, func() {
+				sum, err = protect(ctx, reason, true)
+			})
 			switch {
 			case err != nil:
 				if ctx.Err() == nil {
@@ -344,9 +348,8 @@ func Run(ctx context.Context, opts Options) error {
 			case <-timer.C:
 			}
 		}
-	})
-	// Cancellation ends the running heartbeat before the final fresh-context
-	// checkpoint. Stop protects current bytes and never drains publication.
+	}()
+	// Stop protects current bytes in a fresh context and never drains publication.
 	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var stopErr error

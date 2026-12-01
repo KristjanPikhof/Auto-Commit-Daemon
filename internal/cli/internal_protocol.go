@@ -228,7 +228,11 @@ func runRepositoryWorkerAtRoots(ctx context.Context, errOut io.Writer, roots pat
 		}
 	}
 
-	cctx, cancel := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	// Reconciliation can send SIGTERM again while the final checkpoint is
+	// draining. Keep signals subscribed until every worktree loop has joined.
+	signals, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stopSignals()
+	cctx, cancel := context.WithCancel(signals)
 	defer cancel()
 	wakeSignals := make(chan os.Signal, 1)
 	signal.Notify(wakeSignals, syscall.SIGUSR1)
@@ -278,6 +282,9 @@ func runRepositoryWorkerAtRoots(ctx context.Context, errOut io.Writer, roots pat
 			return fmt.Errorf("acd worker: open %s\nDetails: %w", record.Path, openErr)
 		}
 		closers = append(closers, db)
+		if err := state.MetaSet(cctx, db, workerSocketRepositoryKey, repositoryID); err != nil {
+			return fmt.Errorf("record worker socket identity: %w", err)
+		}
 		restorePending, pendingErr := state.RestoreRepairPending(cctx, db)
 		if pendingErr != nil {
 			return fmt.Errorf("acd worker: inspect interrupted restore for %s\nDetails: %w", record.Path, pendingErr)

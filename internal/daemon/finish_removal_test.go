@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -398,26 +399,22 @@ func TestFinishRemovalEmptyLegacyClientsKeepProtectionRunning(t *testing.T) {
 	var seconds atomic.Int64
 	wake, _ := finishProtectionRun(t, f, func(o *Options) {
 		o.Now = func() time.Time { return base.Add(time.Duration(seconds.Load()) * time.Second) }
-		o.progressHeartbeatEvery = 10 * time.Millisecond
 	})
 	var clients int
 	if err := f.db.ReadSQL().QueryRow("SELECT COUNT(*) FROM daemon_clients").Scan(&clients); err != nil || clients != 0 {
 		t.Fatalf("legacy clients=%d: %v", clients, err)
 	}
 	for step := int64(1); step <= 3; step++ {
-		before, _, err := state.MetaGet(context.Background(), f.db, MetaKeyProtectionObservationEpoch)
-		if err != nil {
-			t.Fatal(err)
-		}
 		seconds.Store(step * 3600)
+		content := strconv.FormatInt(step, 10)
+		finishWrite(t, f.dir, "hourly-edit.txt", content)
 		wake <- struct{}{}
 		finishProtectionWait(t, func() bool {
-			epoch, _, _ := state.MetaGet(context.Background(), f.db, MetaKeyProtectionCoveredEpoch)
-			return epoch != before
+			return finishProtectionHas(t, f, "hourly-edit.txt", content)
 		})
 		finishProtectionWait(t, func() bool {
 			st, ok, _ := state.LoadDaemonState(context.Background(), f.db)
-			return ok && st.Mode == "running" && st.HeartbeatTS >= float64(base.Unix()+step*3600)
+			return ok && st.Mode == "running" && st.HeartbeatTS > 0
 		})
 	}
 	finishWrite(t, f.dir, "after-idle.txt", "protected after the old grace period")

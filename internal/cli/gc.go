@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/central"
+	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/daemon"
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/identity"
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/paths"
 
@@ -126,33 +127,32 @@ func gcReason(ctx context.Context, rec central.RepoRecord, now time.Time) (strin
 	if !fileExists(rec.StateDB) {
 		return "state-db-missing", true
 	}
-	// Dead daemon AND last_heartbeat older than 30 days. We open the state
-	// DB read-only and pull pid + heartbeat_ts; any error is non-fatal —
-	// we keep the entry on the conservative side.
-	pid, hb, err := readDaemonPidAndHeartbeat(ctx, rec.StateDB)
+	// A quiet worker may have an old heartbeat even just before it exits.
+	// Its last protection scan also counts toward the 30-day grace period.
+	pid, lastActivity, err := readDaemonPIDAndActivity(ctx, rec.StateDB)
 	if err != nil {
 		return "", false
 	}
 	if pid > 0 && identity.Alive(pid) {
 		return "", false
 	}
-	if hb == 0 {
-		// Never had a heartbeat — only prune if registry's last_seen is
+	if lastActivity == 0 {
+		// No recorded activity. Only prune if the registry entry is
 		// also stale > 30d, otherwise this could be a brand-new repo.
 		if rec.LastSeenTS > 0 && now.Sub(time.Unix(rec.LastSeenTS, 0)) > gcStaleAge {
 			return "daemon-dead-30d", true
 		}
 		return "", false
 	}
-	if now.Sub(time.Unix(int64(hb), 0)) > gcStaleAge {
+	if now.Sub(time.Unix(int64(lastActivity), 0)) > gcStaleAge {
 		return "daemon-dead-30d", true
 	}
 	return "", false
 }
 
-// readDaemonPidAndHeartbeat reads the singleton daemon_state row from a
+// readDaemonPIDAndActivity reads the singleton daemon_state row from a
 // read-only DSN, never running migrations or touching the file.
-func readDaemonPidAndHeartbeat(ctx context.Context, dbPath string) (pid int, heartbeatTS float64, err error) {
+func readDaemonPIDAndActivity(ctx context.Context, dbPath string) (pid int, activityTS float64, err error) {
 	q := url.Values{}
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("mode", "ro")
@@ -166,12 +166,13 @@ func readDaemonPidAndHeartbeat(ctx context.Context, dbPath string) (pid int, hea
 		return 0, 0, fmt.Errorf("ping: %w", err)
 	}
 	row := conn.QueryRowContext(ctx,
-		`SELECT pid, heartbeat_ts FROM daemon_state WHERE id = 1`)
-	if err := row.Scan(&pid, &heartbeatTS); err != nil {
+		`SELECT pid, MAX(heartbeat_ts, COALESCE((SELECT updated_ts FROM daemon_meta WHERE key = ?), 0))
+FROM daemon_state WHERE id = 1`, daemon.MetaKeyProtectionObservationEpoch)
+	if err := row.Scan(&pid, &activityTS); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, 0, nil
 		}
 		return 0, 0, fmt.Errorf("scan\nDetails: %w", err)
 	}
-	return pid, heartbeatTS, nil
+	return pid, activityTS, nil
 }

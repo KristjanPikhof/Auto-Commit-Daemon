@@ -26,6 +26,12 @@ directory. One worker owns each group under the daemon lock. Linked worktrees
 have separate identities, checkpoints, and settings. PID files and heartbeats
 support diagnosis; they do not replace the ownership lock.
 
+Idle workers wait for file changes. A fallback scan backs off to once every
+two minutes. `acd status` asks the worker directly whether it responds. Reading
+status leaves the checkpoint and heartbeat timestamps alone. The supervisor
+checks each running worker once a minute and handles child exits immediately.
+A missed reply is reported while the worker keeps its repository lock.
+
 On macOS the supervisor and workers descend from the application that starts
 them. ACD uses an owner-only socket and checks the peer UID and repository
 allowlist. It does not install a launchd service. Linux uses a systemd user
