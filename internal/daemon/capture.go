@@ -93,6 +93,10 @@ type CaptureOpts struct {
 	// Both observed HEAD and every stage of the user's index supply exclusions.
 	SubmodulePaths map[string]bool
 	Trace          acdtrace.Logger
+
+	// Supplied by the watch loop to retain metadata from a complete scan.
+	completedExclusions *map[string]skippedPresent
+	completedReads      *map[string]watchFileStamp
 }
 
 // resolveMaxFileBytes consults EnvMaxFileBytes, falls back to default.
@@ -173,7 +177,12 @@ func ProtectWorktree(ctx context.Context, repoRoot string, db *state.DB, cctx Ca
 	if safeIgnore == nil {
 		safeIgnore = state.NewSafeIgnoreMatcher()
 	}
+	var reads map[string]watchFileStamp
+	if opts.completedReads != nil {
+		reads = make(map[string]watchFileStamp)
+	}
 	live, protected, summary, err := walkLive(ctx, repoRoot, walkOpts{
+		reads:         reads,
 		matcher:       matcher,
 		safeIgnore:    safeIgnore,
 		ignoreChecker: opts.IgnoreChecker,
@@ -193,6 +202,12 @@ func ProtectWorktree(ctx context.Context, repoRoot string, db *state.DB, cctx Ca
 	}
 	if summary.Partial {
 		return summary, partialCaptureError(summary)
+	}
+	if opts.completedExclusions != nil {
+		*opts.completedExclusions = protected
+	}
+	if opts.completedReads != nil {
+		*opts.completedReads = reads
 	}
 	return summary, nil
 }
@@ -538,6 +553,7 @@ type walkOpts struct {
 	hashOnly      bool
 	blobHasher    *git.BlobHasher
 	blobBatch     *durableBlobBatch
+	reads         map[string]watchFileStamp
 }
 
 type durableBlobBatch struct {
@@ -545,7 +561,24 @@ type durableBlobBatch struct {
 	bytes int
 }
 
+// An ignored leaf can suppress a watcher wake only while it is the same
+// single-link regular file. A hard-linked alias can change an eligible path.
+type ignoredLeafID struct {
+	device uint64
+	inode  uint64
+}
+
+func singleLinkLeaf(info os.FileInfo) ignoredLeafID {
+	if info != nil && info.Mode().IsRegular() {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink == 1 {
+			return ignoredLeafID{device: uint64(st.Dev), inode: uint64(st.Ino)}
+		}
+	}
+	return ignoredLeafID{}
+}
+
 type skippedPresent struct {
+	leaf   ignoredLeafID
 	Reason string
 	Dir    bool
 }
@@ -789,7 +822,7 @@ func walkLive(ctx context.Context, repoRoot string, opts walkOpts) (map[string]L
 			survivorFiles := make([]candidate, 0, len(fileCands))
 			for j, c := range fileCands {
 				if results[origDirCount+j] {
-					markProtected(c.rel, "gitignore", false)
+					protected[c.rel] = skippedPresent{Reason: "gitignore", leaf: singleLinkLeaf(c.fi)}
 					continue
 				}
 				survivorFiles = append(survivorFiles, c)
@@ -944,6 +977,11 @@ func hashCandidate(ctx context.Context, repoRoot string, c candidateLike, opts w
 	}
 	if !sameFileSnapshot(post, after) || !opts.tree.matches(c.rel, after) {
 		return LiveEntry{}, false, "unstable", nil
+	}
+	if opts.reads != nil {
+		if stamp := readStamp(post, after); stamp.leaf.inode != 0 {
+			opts.reads[c.rel] = stamp
+		}
 	}
 	return LiveEntry{Path: c.rel, Mode: gitModeFor(post.Mode()), OID: oid}, true, "", nil
 }

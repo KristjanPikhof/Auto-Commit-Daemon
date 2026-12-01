@@ -110,12 +110,6 @@ func TestIdleWorkerStatusAndWatchProtection(t *testing.T) {
 	waitFor(t, "ready checkpoint", 10*time.Second, func() bool {
 		return sqliteScalar(t, db, "SELECT COUNT(*) FROM checkpoints WHERE phase='completed'") != "0"
 	})
-	heartbeat := readHeartbeatTs(repo)
-	if heartbeat <= 0 {
-		t.Fatal("missing startup heartbeat")
-	}
-	// Cross both the former one-second write interval and three-second stale threshold.
-	time.Sleep(3500 * time.Millisecond)
 	status := func() ExecResult { return runAcd(t, t.Context(), env, "status", "--repo", repo, "--json") }
 	checkResponsive := func(want bool) {
 		t.Helper()
@@ -131,10 +125,29 @@ func TestIdleWorkerStatusAndWatchProtection(t *testing.T) {
 			t.Fatalf("want responsive=%v and saved checkpoint: %+v", want, result)
 		}
 	}
-	checkResponsive(true)
-	if got := readHeartbeatTs(repo); got != heartbeat {
-		t.Fatalf("idle/status changed heartbeat: %f -> %f", heartbeat, got)
-	}
+	// A long startup or fallback scan legitimately writes progress heartbeats.
+	// Measure a complete quiet interval, identified independently of the stamp.
+	const idleEpoch = "SELECT value FROM daemon_meta WHERE key='protection.covered_epoch' AND (SELECT value FROM daemon_meta WHERE key='protection.complete')='true'"
+	waitFor(t, "idle status interval", 35*time.Second, func() bool {
+		epoch := readDaemonStateScalar(repo, idleEpoch)
+		if epoch == "" {
+			return false
+		}
+		heartbeat := readHeartbeatTs(repo)
+		if heartbeat <= 0 {
+			t.Fatal("missing startup heartbeat")
+		}
+		time.Sleep(3500 * time.Millisecond)
+		checkResponsive(true)
+		got := readHeartbeatTs(repo)
+		if readDaemonStateScalar(repo, idleEpoch) != epoch {
+			return false
+		}
+		if got != heartbeat {
+			t.Fatalf("idle/status changed heartbeat: %f -> %f", heartbeat, got)
+		}
+		return true
+	})
 	pid, err := strconv.Atoi(sqliteScalar(t, db, "SELECT pid FROM daemon_state WHERE id=1"))
 	if err != nil || pid <= 1 {
 		t.Fatalf("invalid worker pid %d: %v", pid, err)

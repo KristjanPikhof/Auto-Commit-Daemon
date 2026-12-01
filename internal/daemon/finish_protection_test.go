@@ -13,6 +13,8 @@ import (
 	"time"
 
 	checkpointpkg "github.com/KristjanPikhof/Auto-Commit-Daemon/internal/checkpoint"
+	"github.com/fsnotify/fsnotify"
+
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/git"
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/state"
 )
@@ -431,5 +433,122 @@ func TestFinishProtectionExcludesNewStagedGitlinkContents(t *testing.T) {
 				t.Fatalf("native staging changed: %s", got)
 			}
 		})
+	}
+}
+
+func TestIgnoredWritesAndForceAddedEditDuringBurst(t *testing.T) {
+	f := newCaptureFixture(t)
+	finishWrite(t, f.dir, ".gitignore", "*.wal\n")
+	finishWrite(t, f.dir, "noise.wal", "noise")
+	finishWrite(t, f.dir, "tracked.wal", "before")
+	_, stop := finishProtectionRun(t, f, func(o *Options) {
+		o.FsnotifyEnabled = true
+		o.Scheduler = Scheduler{Base: time.Hour, IdleCeiling: time.Hour}
+	})
+	defer stop()
+	epoch := func() string {
+		v, ok, err := state.MetaGet(t.Context(), f.db, MetaKeyProtectionCoveredEpoch)
+		if err != nil || !ok {
+			t.Fatalf("covered epoch: %v", err)
+		}
+		return v
+	}
+	finishProtectionWait(t, func() bool {
+		v, _, _ := state.MetaGet(t.Context(), f.db, MetaKeyProtectionComplete)
+		return v == "true"
+	})
+	before := epoch()
+	if err := os.Chmod(filepath.Join(f.dir, "noise.wal"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	noise, err := os.OpenFile(filepath.Join(f.dir, "noise.wal"), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noise.Close()
+	done := make(chan struct{})
+	joined := make(chan struct{})
+	go func() {
+		defer close(joined)
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if _, err := noise.WriteAt([]byte("ignored write"), 0); err != nil {
+					t.Errorf("write ignored file: %v", err)
+					return
+				}
+			}
+		}
+	}()
+	defer func() { close(done); <-joined }()
+	// An ignored burst outlasts both the debounce and its hard tail.
+	time.Sleep(2*MaxDebounceTail + DefaultDebounce)
+	if got := epoch(); got != before {
+		t.Fatalf("ignored writes advanced covered epoch %s -> %s", before, got)
+	}
+	finishWorkerGit(t, f.dir, "add", "-f", "tracked.wal")
+	tracked, err := os.OpenFile(filepath.Join(f.dir, "tracked.wal"), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tracked.Close()
+	if _, err := tracked.WriteAt([]byte("after force-add"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := tracked.Chmod(0755); err != nil {
+		t.Fatal(err)
+	}
+	finishProtectionWait(t, func() bool {
+		cp := finishProtectionLatest(t, f)
+		return cp != nil && strings.HasPrefix(finishWorkerGit(t, f.dir, "ls-tree", cp.CommitOID, "tracked.wal"), "100755") && finishProtectionHas(t, f, "tracked.wal", "after force-add")
+	})
+	if cp := finishProtectionLatest(t, f); cp.Reason != state.CheckpointReasonWatch {
+		t.Fatalf("checkpoint reason %q", cp.Reason)
+	}
+}
+
+func TestIgnoredWriteBatchRequiresPastAndCurrentExclusion(t *testing.T) {
+	f := newCaptureFixture(t)
+	finishWrite(t, f.dir, "cache.tmp", "ignored")
+	finishWrite(t, f.dir, "new.tmp", "no completed scan")
+	exclude := filepath.Join(f.gitDir, "info", "exclude")
+	if err := os.WriteFile(exclude, []byte("*.tmp\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	leaf := filepath.Join(f.dir, "cache.tmp")
+	info, err := os.Lstat(leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skipped := map[string]skippedPresent{"cache.tmp": {Reason: "gitignore", leaf: singleLinkLeaf(info)}}
+	batch := map[string]fsnotify.Op{filepath.Join(f.dir, "cache.tmp"): fsnotify.Write}
+	if !quietWatchBatch(t.Context(), f.dir, batch, skipped, nil) {
+		t.Fatal("ignored leaf should stay quiet")
+	}
+	newPath := filepath.Join(f.dir, "new.tmp")
+	batch[newPath] = fsnotify.Write
+	if quietWatchBatch(t.Context(), f.dir, batch, skipped, nil) {
+		t.Fatal("one unknown path must wake protection for the batch")
+	}
+	delete(batch, newPath)
+	alias := filepath.Join(f.dir, "eligible")
+	if err := os.Link(leaf, alias); err != nil {
+		t.Fatal(err)
+	}
+	if quietWatchBatch(t.Context(), f.dir, batch, skipped, nil) {
+		t.Fatal("ignored hard link can change an eligible alias")
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exclude, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if quietWatchBatch(t.Context(), f.dir, batch, skipped, nil) {
+		t.Fatal("stale ignore rules suppressed a newly eligible write")
 	}
 }
