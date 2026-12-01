@@ -572,8 +572,8 @@ func TestApplySupervisorWorkerFailureProvidesRepairThatMatchesCause(t *testing.T
 		{
 			name:    "old owner",
 			error:   "acd worker: acquire repository ownership: already owned",
-			summary: "older ACD process",
-			next:    "Run acd on",
+			summary: "protection lock",
+			next:    "Run acd setup",
 		},
 		{
 			name:    "unknown startup failure",

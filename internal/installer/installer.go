@@ -363,17 +363,9 @@ func Apply(ctx context.Context, roots paths.Roots, plan Plan, options ApplyOptio
 		return Result{}, err
 	}
 	emitProgress(options, "quiesce", "Saving current changes and stopping old background services")
-	serviceQuiesced, err := quiesceSetup(ctx, roots, options.Executor, plan.Service, plan.PriorService, options.Quiesce)
+	serviceQuiesced, sessionLock, err := fenceSetupRuntime(ctx, roots, options, plan)
 	if err != nil {
 		_ = journal.Advance(context.Background(), plan.OperationID, "needs_attention", "setup quiescence failed", true)
-		return Result{}, err
-	}
-	sessionLock, err := acquireSetupSessionFence(ctx, roots, plan.Service, options.Quiesce)
-	if err != nil {
-		_ = journal.Advance(context.Background(), plan.OperationID, "needs_attention", "setup session quiescence failed", true)
-		if serviceQuiesced {
-			err = errors.Join(err, restoreServiceState(context.Background(), roots, options.Executor, plan.Service, plan.PriorService))
-		}
 		return Result{}, err
 	}
 	releaseSessionLock := func() {
@@ -1186,32 +1178,56 @@ func quiesceSetup(
 	return prior.Loaded, nil
 }
 
-func acquireSetupSessionFence(
-	ctx context.Context,
-	roots paths.Roots,
-	service supervisor.ServiceDefinition,
-	stopWorkers func(context.Context) error,
-) (*supervisor.SessionLifecycleLock, error) {
-	if service.Platform != "session" {
-		return nil, nil
+func fenceSetupRuntime(ctx context.Context, roots paths.Roots, options ApplyOptions, plan Plan) (bool, *supervisor.SessionLifecycleLock, error) {
+	if plan.Service.Platform != "session" {
+		stopped, err := quiesceSetup(ctx, roots, options.Executor, plan.Service, plan.PriorService, options.Quiesce)
+		return stopped, nil, err
 	}
 	lock, err := supervisor.AcquireSessionLifecycleLock(ctx, roots)
 	if err != nil {
-		return nil, err
+		return false, nil, err
 	}
-	// A hook may have started a supervisor between the initial shutdown and
-	// lock acquisition. Recheck shutdown while starts are fenced.
-	if err := shutdownSupervisor(ctx, roots); err != nil {
-		lock.Release()
-		return nil, err
-	}
-	if stopWorkers != nil {
-		if err := stopWorkers(ctx); err != nil {
-			lock.Release()
-			return nil, err
+	stopped := false
+	err = func() error {
+		processes, err := supervisor.RuntimeProcesses(ctx, roots)
+		if err != nil {
+			return err
 		}
+		if len(processes) > 0 {
+			status, statusErr := runtimeStatus(ctx, roots)
+			if statusErr == nil {
+				if err := checkpointUpgradeRepositories(ctx, roots, plan.Registry); err != nil {
+					return err
+				}
+			}
+			stopCtx, cancel := context.WithTimeout(ctx, supervisor.CheckpointBarrierTimeout)
+			defer cancel()
+			if err := stopRuntimeForUpgrade(stopCtx, roots, plan.Registry, status); err != nil {
+				return err
+			}
+			stopped = true
+		} else if plan.PriorService.SessionLoaded && supervisorSessionRunning(ctx, roots) {
+			return errors.New("setup: cannot verify the managed process answering the supervisor socket")
+		}
+		if plan.PriorService.LegacyLoaded {
+			if err := unloadLegacyLaunchd(ctx, options.Executor); err != nil {
+				return err
+			}
+			stopped = true
+		}
+		if options.Quiesce != nil {
+			return options.Quiesce(ctx)
+		}
+		return nil
+	}()
+	if err != nil {
+		lock.Release()
+		if stopped {
+			err = errors.Join(err, restoreServiceState(context.Background(), roots, options.Executor, plan.Service, plan.PriorService))
+		}
+		return false, nil, err
 	}
-	return lock, nil
+	return stopped, lock, nil
 }
 
 func shutdownSupervisor(ctx context.Context, roots paths.Roots) error {

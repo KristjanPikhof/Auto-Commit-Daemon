@@ -64,7 +64,7 @@ func ExitCode(err error) int {
 		return ExitOK
 	}
 	var commandErr *CommandError
-	if errors.As(err, &commandErr) && commandErr.Exit >= ExitInternal && commandErr.Exit <= ExitUnavailable {
+	if errors.As(err, &commandErr) && commandErr.Exit >= ExitInternal && (commandErr.Exit <= ExitUnavailable || commandErr.Code == "worker_owned") {
 		return commandErr.Exit
 	}
 	return ExitInternal

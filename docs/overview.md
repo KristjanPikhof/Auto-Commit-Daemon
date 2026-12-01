@@ -31,6 +31,14 @@ them. ACD uses an owner-only socket and checks the peer UID and repository
 allowlist. It does not install a launchd service. Linux uses a systemd user
 service. Protection resumes through the matching installed runtime.
 
+The supervisor holds its runtime lock until its workers exit. If its socket
+becomes unreachable, ACD reports the problem. A worker that finds its
+repository already owned exits before starting a watcher or writing status.
+On macOS, reviewed setup can retire duplicate session supervisors from an
+older installation. It identifies the managed processes, checkpoints each
+worktree through its owner and checks that the old processes and locks are
+gone before replacing the runtime. If ownership is unclear, setup stops.
+
 The supervisor checks the managed binary digest and protocol compatibility.
 Repository commands refuse an incompatible runtime and direct you to
 `acd setup`. Source changes in a checkout do not update an installed runtime.

@@ -57,6 +57,23 @@ func ensureSessionForOwner(ctx context.Context, roots paths.Roots, binary, logPa
 	if ready {
 		return nil
 	}
+	// A failed IPC probe cannot prove that the owner exited.
+	owner, err := trySupervisorOwner(roots.SupervisorSocketPath())
+	if err != nil {
+		return fmt.Errorf("supervisor: control socket unavailable: %w", err)
+	}
+	if err := owner.Close(); err != nil {
+		return err
+	}
+	if runtime.GOOS == "darwin" && binary == roots.ManagedBinaryPath() {
+		processes, err := RuntimeProcesses(ctx, roots)
+		if err != nil {
+			return err
+		}
+		if len(processes) != 0 {
+			return errors.New("supervisor control socket unavailable while managed processes remain; run acd setup to review the runtime handoff")
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
 		return fmt.Errorf("supervisor: create log directory: %w", err)
 	}
@@ -79,7 +96,7 @@ func ensureSessionForOwner(ctx context.Context, roots paths.Roots, binary, logPa
 	readyProven := false
 	defer func() {
 		if !readyProven {
-			stopSessionChild(command, processDone)
+			stopSessionChild(command, processDone, roots)
 		}
 	}()
 
@@ -198,7 +215,7 @@ func acquireSessionStartLock(ctx context.Context, path string) (*os.File, error)
 	}
 }
 
-func stopSessionChild(command *exec.Cmd, done <-chan error) {
+func stopSessionChild(command *exec.Cmd, done <-chan error, roots paths.Roots) {
 	if command == nil || command.Process == nil {
 		return
 	}
@@ -209,6 +226,13 @@ func stopSessionChild(command *exec.Cmd, done <-chan error) {
 	case <-done:
 		return
 	case <-timer.C:
+		// Once a server owns the runtime it may be draining a checkpoint.
+		// Its existing Wait goroutine will reap it when that drain completes.
+		probe, err := trySupervisorOwner(roots.SupervisorSocketPath())
+		if err != nil {
+			return
+		}
+		defer probe.Close()
 		_ = command.Process.Kill()
 		<-done
 	}
@@ -224,4 +248,12 @@ func releaseSessionStartLock(file *os.File) {
 	}
 	_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
 	_ = file.Close()
+}
+
+// RuntimeProcess identifies a managed macOS session process across PID reuse.
+type RuntimeProcess struct {
+	PID, Parent  int
+	Start        int64
+	IDVersion    uint32
+	RepositoryID string
 }

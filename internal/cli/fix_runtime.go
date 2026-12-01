@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/central"
@@ -87,7 +88,7 @@ func withQuiescedRepositoryRuntimeForCommand(
 		endErr = errors.New(endResponse.Error.Message)
 	}
 	if endErr == nil && len(enabled) > 0 {
-		endErr = waitRepositoryWorkerProtected(endCtx, roots, repositoryID)
+		endErr = waitControlWorkerReady(endCtx, controlRepoLookup{Roots: roots, Record: enabled[0]}, 30*time.Second, io.Discard)
 	}
 	endCancel()
 	if endErr != nil {

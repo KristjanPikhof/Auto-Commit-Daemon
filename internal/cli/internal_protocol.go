@@ -215,6 +215,18 @@ func runRepositoryWorkerAtRoots(ctx context.Context, errOut io.Writer, roots pat
 		return fmt.Errorf("acd worker: acquire repository ownership\nDetails: %w", err)
 	}
 	defer lock.Release()
+	report := func(state string) {
+		_ = supervisor.WriteWorkerRuntimeStatus(roots, supervisor.WorkerRuntimeStatus{
+			RepositoryID: repositoryID, PID: os.Getpid(), State: state,
+		})
+	}
+	report("starting")
+	var protected atomic.Int32
+	worktreeProtected := func() {
+		if int(protected.Add(1)) == len(records) {
+			report("running")
+		}
+	}
 
 	cctx, cancel := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
@@ -283,6 +295,7 @@ func runRepositoryWorkerAtRoots(ctx context.Context, errOut io.Writer, roots pat
 		opts.RepoHash = repositoryID
 		opts.SkipDaemonLock = true
 		opts.SkipSignals = true
+		opts.OnFirstProtection = worktreeProtected
 		gate := &sync.RWMutex{}
 		restoreHeld := &atomic.Bool{}
 		restoreHeld.Store(restorePending)
@@ -335,13 +348,19 @@ func runRepositoryWorkerAtRoots(ctx context.Context, errOut io.Writer, roots pat
 	workerHandler := &repositoryWorkerHandler{
 		repositoryID: repositoryID, runtimes: runtimes, wake: wakeWorker,
 		activityHints: activityHints,
+		protected:     &protected,
 	}
 	workerServerErr := make(chan error, 1)
+	var serverJob sync.WaitGroup
+	serverJob.Add(1)
 	go func() {
+		defer serverJob.Done()
 		workerServerErr <- supervisor.ServeWorker(cctx,
 			supervisor.WorkerSocketPath(roots, repositoryID), workerHandler)
 	}()
 	defer func() {
+		cancel()
+		serverJob.Wait()
 		activityHints.Close()
 	}()
 	select {
@@ -369,12 +388,11 @@ func superviseRepositoryWorker(ctx context.Context, out, errOut io.Writer, roots
 	if err := inheritSupervisorWorkerEnvironment(ctx, roots, repositoryID); err != nil {
 		return err
 	}
-	cctx, cancel := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
-	defer cancel()
-	runner := func(ctx context.Context, _ io.Writer, errOut io.Writer, repositoryID, publicationHold string) error {
-		return runRepositoryWorkerAtRoots(ctx, errOut, roots, repositoryID, publicationHold)
+	err := runRepositoryWorkerAtRoots(ctx, errOut, roots, repositoryID, publicationHold)
+	if errors.Is(err, daemon.ErrDaemonLockHeld) {
+		return &CommandError{Code: "worker_owned", Exit: supervisor.WorkerOwnedExit, rendered: true}
 	}
-	return superviseRepositoryWorkerWith(cctx, out, errOut, roots, repositoryID, publicationHold, runner)
+	return err
 }
 
 func inheritSupervisorWorkerEnvironment(ctx context.Context, roots paths.Roots, repositoryID string) error {
@@ -410,132 +428,6 @@ func inheritSupervisorWorkerEnvironment(ctx context.Context, roots paths.Roots, 
 		}
 	}
 	return nil
-}
-
-type repositoryWorkerRunner func(context.Context, io.Writer, io.Writer, string, string) error
-
-func superviseRepositoryWorkerWith(
-	ctx context.Context,
-	out, errOut io.Writer,
-	roots paths.Roots,
-	repositoryID, publicationHold string,
-	runner repositoryWorkerRunner,
-) error {
-	restarts := 0
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-		_ = supervisor.WriteWorkerRuntimeStatus(roots, supervisor.WorkerRuntimeStatus{
-			RepositoryID: repositoryID, PID: os.Getpid(), State: "starting", Restarts: restarts,
-		})
-		started := time.Now()
-		attemptCtx, attemptCancel := context.WithCancel(ctx)
-		runDone := make(chan error, 1)
-		go func() {
-			runDone <- runner(attemptCtx, out, errOut, repositoryID, publicationHold)
-		}()
-		readyDone := make(chan error, 1)
-		go func() {
-			readyDone <- waitRepositoryWorkerProtected(attemptCtx, roots, repositoryID)
-		}()
-		var runErr error
-		ready := false
-		runExited := false
-		for !runExited {
-			select {
-			case <-ctx.Done():
-				attemptCancel()
-				<-runDone
-				return nil
-			case runErr = <-runDone:
-				runExited = true
-			case readyErr := <-readyDone:
-				if readyErr == nil && !ready {
-					ready = true
-					_ = supervisor.WriteWorkerRuntimeStatus(roots, supervisor.WorkerRuntimeStatus{
-						RepositoryID: repositoryID, PID: os.Getpid(), State: "running", Restarts: restarts,
-					})
-				}
-				readyDone = nil
-			}
-		}
-		attemptCancel()
-		if ctx.Err() != nil {
-			return nil
-		}
-		if time.Since(started) >= 5*time.Minute {
-			restarts = 0
-		}
-		restarts++
-		message := "worker exited unexpectedly"
-		if runErr != nil {
-			message = runErr.Error()
-		}
-		stateName := "backoff"
-		if restarts >= 5 {
-			stateName = "needs_action"
-		}
-		_ = supervisor.WriteWorkerRuntimeStatus(roots, supervisor.WorkerRuntimeStatus{
-			RepositoryID: repositoryID, PID: os.Getpid(), State: stateName,
-			Restarts: restarts, LastError: message,
-		})
-		timer := time.NewTimer(supervisor.WorkerRestartDelay(restarts))
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
-			return nil
-		case <-timer.C:
-		}
-	}
-}
-
-func waitRepositoryWorkerProtected(ctx context.Context, roots paths.Roots, repositoryID string) error {
-	registry, err := central.Load(roots)
-	if err != nil {
-		return err
-	}
-	records := make([]central.RepoRecord, 0)
-	for _, record := range registry.Repos {
-		if record.RepositoryID == repositoryID && !record.LifecycleDisabled() {
-			records = append(records, record)
-		}
-	}
-	if len(records) == 0 {
-		return fmt.Errorf("acd worker: no enabled worktrees for repository %s", repositoryID)
-	}
-	sort.Slice(records, func(i, j int) bool { return records[i].WorktreeID < records[j].WorktreeID })
-	socket := supervisor.WorkerSocketPath(roots, repositoryID)
-	for {
-		allProtected := true
-		for _, record := range records {
-			request := supervisor.Request{
-				Version: supervisor.ProtocolVersion,
-				ID:      fmt.Sprintf("worker-ready-%s-%d", record.WorktreeID, time.Now().UnixNano()),
-				Method:  "checkpoint_barrier", RepositoryID: repositoryID,
-				WorktreeID: record.WorktreeID, DeadlineMS: time.Now().Add(supervisor.CheckpointBarrierTimeout).UnixMilli(),
-			}
-			response, requestErr := supervisor.DoWorker(ctx, socket, request, supervisor.CheckpointBarrierTimeout)
-			if requestErr != nil || response.Error != nil {
-				allProtected = false
-				break
-			}
-		}
-		if allProtected {
-			return nil
-		}
-		timer := time.NewTimer(250 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
 }
 
 func validateWorkerRoots(roots paths.Roots) error {
@@ -624,6 +516,7 @@ type workerRuntime struct {
 }
 
 type repositoryWorkerHandler struct {
+	protected     *atomic.Int32
 	repositoryID  string
 	runtimes      map[string]*workerRuntime
 	wake          func(string)
@@ -638,7 +531,7 @@ func (h *repositoryWorkerHandler) HandleWorkerRequest(ctx context.Context, reque
 			}
 		}
 		return supervisor.WorkerReadiness{
-			RepositoryID: h.repositoryID, PID: os.Getpid(), Ready: true,
+			RepositoryID: h.repositoryID, PID: os.Getpid(), Ready: h.protected == nil || int(h.protected.Load()) == len(h.runtimes),
 		}, nil
 	}
 	runtime, err := h.runtime(request.WorktreeID)
