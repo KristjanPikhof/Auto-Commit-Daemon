@@ -40,6 +40,7 @@ type Options struct {
 	OperationGate                *sync.RWMutex
 	ProtectionGate               *sync.Mutex
 	FinishRecoveryDone           bool
+	OnFirstProtection            func()
 	MaxFileBytes                 int64
 	SensitiveMatcher             *state.SensitiveMatcher
 	SafeIgnoreMatcher            *state.SafeIgnoreMatcher
@@ -304,6 +305,10 @@ func Run(ctx context.Context, opts Options) error {
 				delay = opts.Scheduler.NextIdle(delay)
 			}
 			recordHealth(ctx, sum, err, now().Add(delay))
+			if err == nil && opts.OnFirstProtection != nil {
+				opts.OnFirstProtection()
+				opts.OnFirstProtection = nil
+			}
 			previousCheckpoint = sum.CheckpointID
 			current := now()
 			day := current.UTC().Format("2006-01-02")

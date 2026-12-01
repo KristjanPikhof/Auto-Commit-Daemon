@@ -329,12 +329,12 @@ func TestStatusReportsExpiredStartupAdmissionWithoutStoppingRetry(t *testing.T) 
 	const repositoryID = "0000000000000000"
 	if err := WriteWorkerRuntimeStatus(roots, WorkerRuntimeStatus{
 		RepositoryID: repositoryID,
-		State:        "starting",
+		PID:          os.Getpid(), State: "starting",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	worker := &workerProcess{
-		id: repositoryID, cmd: &exec.Cmd{},
+		id: repositoryID, cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}},
 		started: time.Now().Add(-workerStartupAdmissionLease - time.Second),
 	}
 	server := &Server{
@@ -435,7 +435,7 @@ func TestReconcileBoundsDirectProtectionStartupAcrossCycles(t *testing.T) {
 		t.Fatal("second reconcile exceeded the concurrent startup limit")
 	}
 	if err := WriteWorkerRuntimeStatus(roots, WorkerRuntimeStatus{
-		RepositoryID: "0000000000000000", State: "running",
+		RepositoryID: "0000000000000000", PID: server.workers["0000000000000000"].cmd.Process.Pid, State: "running",
 	}); err != nil {
 		t.Fatal(err)
 	}

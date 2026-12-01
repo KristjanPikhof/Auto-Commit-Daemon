@@ -96,17 +96,20 @@ type Server struct {
 }
 
 type workerProcess struct {
-	id          string
-	cmd         *exec.Cmd
-	started     time.Time
-	restarts    int
-	nextStart   time.Time
-	lastError   string
-	intentional bool
-	signature   string
-	desired     string
-	launchd     bool
+	id             string
+	cmd            *exec.Cmd
+	started        time.Time
+	restarts       int
+	nextStart      time.Time
+	lastError      string
+	intentional    bool
+	signature      string
+	desired        string
+	ownedElsewhere bool
+	launchd        bool
 }
+
+const WorkerOwnedExit = 75
 
 var restartDelays = []time.Duration{time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second, 30 * time.Second}
 
@@ -143,6 +146,11 @@ func (s *Server) Run(ctx context.Context) error {
 	if err := os.MkdirAll(filepath.Dir(socket), 0o700); err != nil {
 		return fmt.Errorf("supervisor: create run directory: %w", err)
 	}
+	owner, err := trySupervisorOwner(socket)
+	if err != nil {
+		return err
+	}
+	defer owner.Close()
 	if err := removeStaleSocket(socket); err != nil {
 		return err
 	}
@@ -191,14 +199,21 @@ func (s *Server) Run(ctx context.Context) error {
 		go s.serveConnection(ctx, conn)
 	}
 	s.shutdownWorkers()
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	shutdownErr := s.waitWorkersStopped(shutdownCtx)
-	shutdownCancel()
-	if shutdownErr == nil {
-		return nil
-	}
-	s.forceKillWorkers()
 	return s.waitWorkersStopped(context.Background())
+}
+
+// Keep this inode in place across owners. The socket may disappear while its
+// listener and workers are still alive.
+func trySupervisorOwner(socket string) (*os.File, error) {
+	file, err := os.OpenFile(socket+".owner.lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		return nil, fmt.Errorf("supervisor: cannot acquire runtime ownership: %w", err)
+	}
+	return file, nil
 }
 
 func removeStaleSocket(path string) error {
@@ -216,6 +231,9 @@ func removeStaleSocket(path string) error {
 	if dialErr == nil {
 		_ = conn.Close()
 		return fmt.Errorf("supervisor: socket already has a live owner")
+	}
+	if !errors.Is(dialErr, syscall.ECONNREFUSED) {
+		return fmt.Errorf("supervisor: cannot verify stale socket: %w", dialErr)
 	}
 	if err := os.Remove(path); err != nil {
 		return fmt.Errorf("supervisor: remove stale socket: %w", err)
@@ -419,7 +437,9 @@ func (s *Server) status() Status {
 		item := WorkerStatus{RepositoryID: worker.id, Restarts: worker.restarts, LastError: worker.lastError, State: "backoff", Version: s.Version}
 		runtimeStatus, runtimeStatusErr := ReadWorkerRuntimeStatus(s.Roots, worker.id)
 		active := worker.launchd || worker.cmd != nil
-		if runtimeStatusErr == nil && active {
+		if worker.ownedElsewhere {
+			item.State = "needs_action"
+		} else if runtimeStatusErr == nil && active && (worker.launchd || worker.cmd.Process != nil && worker.cmd.Process.Pid == runtimeStatus.PID) {
 			item.PID = runtimeStatus.PID
 			item.State = runtimeStatus.State
 			item.Restarts = runtimeStatus.Restarts
@@ -541,6 +561,7 @@ func (s *Server) reconcile(ctx context.Context) error {
 			if worker.intentional {
 				continue
 			}
+			worker.ownedElsewhere = false
 			worker.signature = signature
 			worker.restarts = 0
 			worker.nextStart = time.Time{}
@@ -582,7 +603,7 @@ func workerHoldsStartupAdmission(
 		return false
 	}
 	started := worker.started
-	if statusErr == nil {
+	if statusErr == nil && (worker.cmd == nil || worker.cmd.Process == nil || worker.cmd.Process.Pid == status.PID) {
 		if status.State != "starting" {
 			return false
 		}
@@ -605,7 +626,7 @@ func startableWorkerIDs(workers map[string]*workerProcess, now time.Time, limit 
 	}
 	ids := make([]string, 0, len(workers))
 	for id, worker := range workers {
-		if worker != nil && worker.cmd == nil && !worker.launchd && !now.Before(worker.nextStart) {
+		if worker != nil && worker.cmd == nil && !worker.launchd && !worker.ownedElsewhere && !now.Before(worker.nextStart) {
 			ids = append(ids, id)
 		}
 	}
@@ -630,14 +651,14 @@ func (s *Server) startWorkerLocked(ctx context.Context, worker *workerProcess) {
 		s.startLaunchdWorkerLocked(ctx, worker, args)
 		return
 	}
-	_ = RemoveWorkerRuntimeStatus(s.Roots, worker.id)
-	// Request contexts bound reconciliation, not the lifetime of a protection
-	// worker. Maintenance and restart requests end as soon as they respond.
+	// Shutdown explicitly signals and joins each child so its final checkpoint
+	// can finish even after the supervisor context is cancelled.
 	workerCtx := s.workerCtx
 	if workerCtx == nil {
 		workerCtx = context.Background()
 	}
 	cmd := exec.CommandContext(workerCtx, s.BinaryPath, args...)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.Env = ProcessEnvironment(s.Roots, os.Environ())
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -661,6 +682,12 @@ func (s *Server) startWorkerLocked(ctx context.Context, worker *workerProcess) {
 		current.cmd = nil
 		if current.intentional || s.closing {
 			current.intentional = false
+			return
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == WorkerOwnedExit {
+			current.ownedElsewhere = true
+			current.lastError = "another process owns the repository lock"
 			return
 		}
 		if time.Since(current.started) >= 5*time.Minute {

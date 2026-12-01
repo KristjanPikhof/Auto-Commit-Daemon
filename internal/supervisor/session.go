@@ -57,6 +57,14 @@ func ensureSessionForOwner(ctx context.Context, roots paths.Roots, binary, logPa
 	if ready {
 		return nil
 	}
+	// A failed IPC probe cannot prove that the owner exited.
+	owner, err := trySupervisorOwner(roots.SupervisorSocketPath())
+	if err != nil {
+		return fmt.Errorf("supervisor: control socket unavailable: %w", err)
+	}
+	if err := owner.Close(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
 		return fmt.Errorf("supervisor: create log directory: %w", err)
 	}
