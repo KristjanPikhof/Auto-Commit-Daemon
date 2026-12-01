@@ -547,8 +547,10 @@ type walkOpts struct {
 }
 
 type durableBlobBatch struct {
-	items []git.DurableBlob
-	bytes int
+	verifier *git.BlobVerifier
+	err      error
+	items    []git.DurableBlob
+	bytes    int
 }
 
 // An ignored leaf can suppress a watcher wake only while it is the same
@@ -623,9 +625,9 @@ func classifyIgnoredBatched(ctx context.Context, ig *git.IgnoreChecker, paths []
 //     equivalent), preserving the legacy CLAUDE.md regression. They are
 //     captured as mode-120000 candidates instead.
 //   - Sensitive + ignore checks short-circuit before O_NOFOLLOW + read.
-//   - All errors except context cancellation are soft: the daemon must keep
-//     running across permission errors or file races.
-func walkLive(ctx context.Context, repoRoot string, opts walkOpts) (map[string]LiveEntry, map[string]skippedPresent, CaptureSummary, error) {
+//   - Unreadable or unstable files can yield partial coverage. A failed Git
+//     batch invalidates the scan because some object proofs are missing.
+func walkLive(ctx context.Context, repoRoot string, opts walkOpts) (live map[string]LiveEntry, protected map[string]skippedPresent, summary CaptureSummary, walkErr error) {
 	tree, err := openProtectionTree(repoRoot)
 	if err != nil {
 		return nil, nil, CaptureSummary{}, err
@@ -643,12 +645,8 @@ func walkLive(ctx context.Context, repoRoot string, opts walkOpts) (map[string]L
 		}
 		opts.blobHasher = &hasher
 	}
-	if opts.durable {
-		opts.blobBatch = &durableBlobBatch{}
-	}
-	live := map[string]LiveEntry{}
-	protected := map[string]skippedPresent{}
-	var summary CaptureSummary
+	live = map[string]LiveEntry{}
+	protected = map[string]skippedPresent{}
 	markProtected := func(rel, reason string, dir bool) {
 		if reason == "" {
 			return
@@ -828,12 +826,24 @@ func walkLive(ctx context.Context, repoRoot string, opts walkOpts) (map[string]L
 		return nil, protected, summary, err
 	}
 
+	if opts.durable && len(pending) > 0 {
+		verifier, err := git.NewBlobVerifier(ctx, repoRoot)
+		if err != nil {
+			return nil, protected, summary, err
+		}
+		defer func() { walkErr = errors.Join(walkErr, verifier.Close()) }()
+		opts.blobBatch = &durableBlobBatch{verifier: verifier}
+	}
+
 	for _, c := range pending {
 		if err := ctx.Err(); err != nil {
 			return nil, protected, summary, err
 		}
 		summary.WalkedFiles++
 		entry, ok, reason, err := hashCandidate(ctx, repoRoot, c, opts)
+		if opts.blobBatch != nil && opts.blobBatch.err != nil {
+			return nil, protected, summary, opts.blobBatch.err
+		}
 		if err != nil {
 			markProtected(c.rel, "unreadable", false)
 			summary.Errors++
@@ -847,7 +857,7 @@ func walkLive(ctx context.Context, repoRoot string, opts walkOpts) (map[string]L
 		live[c.rel] = entry
 	}
 	if opts.blobBatch != nil {
-		if err := opts.blobBatch.flush(ctx, repoRoot); err != nil {
+		if err := opts.blobBatch.flush(); err != nil {
 			return nil, protected, summary, err
 		}
 	}
@@ -897,7 +907,7 @@ func hashCandidate(ctx context.Context, repoRoot string, c candidateLike, opts w
 		if opts.blobHasher != nil {
 			oid, herr = opts.blobHasher.BlobOID(content)
 			if herr == nil && opts.blobBatch != nil {
-				herr = opts.blobBatch.add(ctx, repoRoot, oid, content)
+				herr = opts.blobBatch.add(oid, content)
 			}
 		} else {
 			oid, _, herr = git.HashSymlinkBlob(ctx, repoRoot, target)
@@ -951,7 +961,7 @@ func hashCandidate(ctx context.Context, repoRoot string, c candidateLike, opts w
 			if opts.blobHasher != nil {
 				oid, err = opts.blobHasher.BlobOID(buf)
 				if err == nil && opts.blobBatch != nil {
-					err = opts.blobBatch.add(ctx, repoRoot, oid, buf)
+					err = opts.blobBatch.add(oid, buf)
 				}
 			} else {
 				oid, err = git.HashObjectStdin(ctx, repoRoot, buf)
@@ -1061,23 +1071,24 @@ func partialCaptureError(summary CaptureSummary) error {
 	return fmt.Errorf("daemon: protection scan incomplete (unreadable=%d unstable=%d); readable files saved in a partial checkpoint", summary.Errors, summary.Oversize)
 }
 
-func (b *durableBlobBatch) add(ctx context.Context, repoRoot, oid string, content []byte) error {
+func (b *durableBlobBatch) add(oid string, content []byte) error {
 	b.items = append(b.items, git.DurableBlob{OID: oid, Content: content})
 	b.bytes += len(content)
 	if len(b.items) < durableBlobBatchCount && b.bytes < durableBlobBatchBytes {
 		return nil
 	}
-	return b.flush(ctx, repoRoot)
+	return b.flush()
 }
 
-func (b *durableBlobBatch) flush(ctx context.Context, repoRoot string) error {
+func (b *durableBlobBatch) flush() error {
 	if len(b.items) == 0 {
 		return nil
 	}
 	items := b.items
 	b.items = nil
 	b.bytes = 0
-	return git.EnsureBlobObjectsDurable(ctx, repoRoot, items)
+	b.err = b.verifier.Ensure(items)
+	return b.err
 }
 
 const (

@@ -28,7 +28,16 @@ func TestBlobHasherMatchesGitAndDurablyWritesMissingObjects(t *testing.T) {
 	if computed, err := hasher.BlobOID(contents[0]); err != nil || computed != firstOID {
 		t.Fatalf("computed existing blob=(%q,%v), want %q", computed, err, firstOID)
 	}
-	if err := EnsureBlobObjectsDurable(ctx, repo, []DurableBlob{
+	verifier, err := NewBlobVerifier(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := verifier.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := verifier.Ensure([]DurableBlob{
 		{OID: firstOID, Content: contents[0]},
 		{OID: secondOID, Content: contents[1]},
 		{OID: secondOID, Content: contents[1]},
@@ -50,7 +59,12 @@ func TestEnsureBlobObjectsDurableRejectsOIDContentMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = EnsureBlobObjectsDurable(context.Background(), repo, []DurableBlob{{
+	verifier, err := NewBlobVerifier(t.Context(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer verifier.Close()
+	err = verifier.Ensure([]DurableBlob{{
 		OID: oid, Content: []byte("different\n"),
 	}})
 	if err == nil || !strings.Contains(err.Error(), "want "+oid) {

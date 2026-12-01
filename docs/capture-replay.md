@@ -16,6 +16,9 @@ Complete polling repairs missed watcher events. An idle worker backs off;
 unchanged scans reuse existing protection evidence. Idle time, stop events,
 and integration hints never trigger a finish.
 
+During a scan, one Git process checks bounded batches of blob IDs and types.
+ACD writes and verifies missing blobs before it records coverage.
+
 Reusing a checkpoint requires its private ref to still point directly to the
 recorded commit. A missing, moved, or symbolic ref leaves coverage incomplete;
 read-only status also reports the failed proof. ACD does not replace ambiguous

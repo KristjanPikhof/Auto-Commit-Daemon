@@ -22,6 +22,9 @@
   scan excluded and Git still ignores. Tracked files, hard links, replaced
   files, creates, deletes, and renames still trigger protection scans.
 
+- Each protection scan uses one Git process to check batches of blob IDs.
+  Missing blobs still get written and verified before the checkpoint completes.
+
 - Idle workers no longer write a heartbeat every second. Status checks the
   worker directly, and the supervisor watches for registry changes and exits.
 
