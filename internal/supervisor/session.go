@@ -96,7 +96,7 @@ func ensureSessionForOwner(ctx context.Context, roots paths.Roots, binary, logPa
 	readyProven := false
 	defer func() {
 		if !readyProven {
-			stopSessionChild(command, processDone)
+			stopSessionChild(command, processDone, roots)
 		}
 	}()
 
@@ -215,7 +215,7 @@ func acquireSessionStartLock(ctx context.Context, path string) (*os.File, error)
 	}
 }
 
-func stopSessionChild(command *exec.Cmd, done <-chan error) {
+func stopSessionChild(command *exec.Cmd, done <-chan error, roots paths.Roots) {
 	if command == nil || command.Process == nil {
 		return
 	}
@@ -226,6 +226,13 @@ func stopSessionChild(command *exec.Cmd, done <-chan error) {
 	case <-done:
 		return
 	case <-timer.C:
+		// Once a server owns the runtime it may be draining a checkpoint.
+		// Its existing Wait goroutine will reap it when that drain completes.
+		probe, err := trySupervisorOwner(roots.SupervisorSocketPath())
+		if err != nil {
+			return
+		}
+		defer probe.Close()
 		_ = command.Process.Kill()
 		<-done
 	}

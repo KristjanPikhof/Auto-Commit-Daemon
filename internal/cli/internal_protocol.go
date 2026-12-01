@@ -351,11 +351,16 @@ func runRepositoryWorkerAtRoots(ctx context.Context, errOut io.Writer, roots pat
 		protected:     &protected,
 	}
 	workerServerErr := make(chan error, 1)
+	var serverJob sync.WaitGroup
+	serverJob.Add(1)
 	go func() {
+		defer serverJob.Done()
 		workerServerErr <- supervisor.ServeWorker(cctx,
 			supervisor.WorkerSocketPath(roots, repositoryID), workerHandler)
 	}()
 	defer func() {
+		cancel()
+		serverJob.Wait()
 		activityHints.Close()
 	}()
 	select {

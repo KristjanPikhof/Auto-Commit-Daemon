@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -54,11 +55,13 @@ func ServeWorker(ctx context.Context, socketPath string, handler WorkerHandler) 
 		return err
 	}
 	defer listener.Close()
-	defer os.Remove(socketPath)
 	if err := os.Chmod(socketPath, 0o600); err != nil {
 		return err
 	}
-	go func() { <-ctx.Done(); _ = listener.Close() }()
+	serveCtx, cancel := context.WithCancel(ctx)
+	var clients sync.WaitGroup
+	defer func() { cancel(); clients.Wait() }()
+	go func() { <-serveCtx.Done(); _ = listener.Close() }()
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -67,7 +70,13 @@ func ServeWorker(ctx context.Context, socketPath string, handler WorkerHandler) 
 			}
 			return err
 		}
-		go serveWorkerConnection(ctx, conn, handler)
+		clients.Add(1)
+		go func() {
+			defer clients.Done()
+			stop := context.AfterFunc(serveCtx, func() { _ = conn.Close() })
+			defer stop()
+			serveWorkerConnection(serveCtx, conn, handler)
+		}()
 	}
 }
 

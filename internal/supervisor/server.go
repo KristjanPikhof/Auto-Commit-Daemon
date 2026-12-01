@@ -159,7 +159,10 @@ func (s *Server) Run(ctx context.Context) error {
 		return fmt.Errorf("supervisor: listen: %w", err)
 	}
 	defer listener.Close()
-	defer os.Remove(socket)
+	defer func() {
+		s.shutdownWorkers()
+		_ = s.waitWorkersStopped(context.Background())
+	}()
 	if err := os.Chmod(socket, 0o600); err != nil {
 		return fmt.Errorf("supervisor: chmod socket: %w", err)
 	}
@@ -198,8 +201,7 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		go s.serveConnection(ctx, conn)
 	}
-	s.shutdownWorkers()
-	return s.waitWorkersStopped(context.Background())
+	return nil
 }
 
 // Keep this inode in place across owners. The socket may disappear while its
@@ -442,7 +444,7 @@ func (s *Server) status() Status {
 		} else if runtimeStatusErr == nil && active && (worker.launchd || worker.cmd.Process != nil && worker.cmd.Process.Pid == runtimeStatus.PID) {
 			item.PID = runtimeStatus.PID
 			item.State = runtimeStatus.State
-			item.Restarts = runtimeStatus.Restarts
+			item.Restarts += runtimeStatus.Restarts
 			item.LastError = runtimeStatus.LastError
 		} else if worker.launchd {
 			item.State = "starting"
@@ -531,7 +533,9 @@ func (s *Server) reconcile(ctx context.Context) error {
 			if worker.launchd || worker.cmd != nil {
 				continue
 			}
-			_ = RemoveWorkerRuntimeStatus(s.Roots, id)
+			if !worker.ownedElsewhere {
+				_ = RemoveWorkerRuntimeStatus(s.Roots, id)
+			}
 			delete(s.workers, id)
 		}
 	}
@@ -791,10 +795,6 @@ func restartDelay(restarts int) time.Duration {
 	}
 	return restartDelays[index]
 }
-
-// WorkerRestartDelay is shared by the launchd worker wrapper so macOS and
-// Linux preserve the same bounded restart contract.
-func WorkerRestartDelay(restarts int) time.Duration { return restartDelay(restarts) }
 
 func (s *Server) shutdownWorkers() {
 	s.mu.Lock()
