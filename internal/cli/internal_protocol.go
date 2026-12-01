@@ -278,6 +278,9 @@ func runRepositoryWorkerAtRoots(ctx context.Context, errOut io.Writer, roots pat
 			return fmt.Errorf("acd worker: open %s\nDetails: %w", record.Path, openErr)
 		}
 		closers = append(closers, db)
+		if err := state.MetaSet(cctx, db, workerSocketRepositoryKey, repositoryID); err != nil {
+			return fmt.Errorf("record worker socket identity: %w", err)
+		}
 		restorePending, pendingErr := state.RestoreRepairPending(cctx, db)
 		if pendingErr != nil {
 			return fmt.Errorf("acd worker: inspect interrupted restore for %s\nDetails: %w", record.Path, pendingErr)

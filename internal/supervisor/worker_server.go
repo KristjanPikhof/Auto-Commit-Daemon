@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/paths"
 )
 
 func WorkerSocketPath(roots interface{ SupervisorSocketPath() string }, repositoryID string) string {
@@ -25,6 +27,23 @@ type WorkerReadiness struct {
 	RepositoryID string `json:"repository_id"`
 	PID          int    `json:"pid"`
 	Ready        bool   `json:"ready"`
+}
+
+// ProbeWorker verifies the responding owner without opening a worktree database.
+func ProbeWorker(ctx context.Context, roots paths.Roots, repositoryID string, pid int) (ready, responsive bool) {
+	if pid <= 0 {
+		return false, false
+	}
+	reply, err := DoWorker(ctx, WorkerSocketPath(roots, repositoryID), Request{Version: ProtocolVersion, ID: "worker-readiness", Method: "status", RepositoryID: repositoryID}, time.Second)
+	if err != nil || !reply.OK || reply.Error != nil {
+		return false, false
+	}
+	data, err := json.Marshal(reply.Data)
+	var owner WorkerReadiness
+	if err != nil || json.Unmarshal(data, &owner) != nil || owner.PID != pid || owner.RepositoryID != repositoryID {
+		return false, false
+	}
+	return owner.Ready, true
 }
 
 type WorkerHandler interface {

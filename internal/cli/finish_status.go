@@ -18,7 +18,10 @@ import (
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/identity"
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/paths"
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/state"
+	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/supervisor"
 )
+
+const workerSocketRepositoryKey = "worker.socket_repository"
 
 var errFinishScopeUnknown = errors.New("saved exclusion scope is unavailable")
 
@@ -221,7 +224,18 @@ func readFinishStatusReport(ctx context.Context, rec central.RepoRecord, now tim
 	}
 	report.HeartbeatTS = int64(heartbeat)
 	report.HeartbeatAgeSeconds = max(0, int64(now.Unix())-int64(heartbeat))
-	responsive := report.Daemon == "running" && report.PID > 0 && identity.Alive(report.PID) && heartbeat > 0 && now.Sub(time.Unix(0, int64(heartbeat*1e9))) <= 3*time.Second
+	responsive := false
+	if report.Daemon == "running" && report.PID > 0 {
+		if repositoryID := get(workerSocketRepositoryKey); repositoryID != "" {
+			roots, err := paths.Resolve()
+			if err == nil && (rec.RepositoryID == "" || repositoryID == rec.RepositoryID) {
+				_, responsive = supervisor.ProbeWorker(ctx, roots, repositoryID, report.PID)
+			}
+		} else {
+			// Older workers advertise liveness only through their heartbeat.
+			responsive = heartbeat > 0 && now.Sub(time.Unix(0, int64(heartbeat*1e9))) <= 3*time.Second && identity.Alive(report.PID)
+		}
+	}
 	report.Stale = report.Daemon == "running" && !responsive
 	hasClients, err := state.LegacyTableExists(ctx, db, "daemon_clients")
 	if err != nil {
@@ -602,7 +616,7 @@ func applyFinishControlStatus(res *controlResult, report statusReport, alive boo
 	case report.Stale || report.Daemon != "running" || !alive:
 		res.OK = false
 		res.Health = controlHealthNeedsAttention
-		res.Summary = "Background protection is not running."
+		res.Summary = "ACD could not confirm that background protection is running."
 		res.NextAction = "Run `acd on` to start protection."
 	case report.CaptureHealth.Error != "":
 		res.OK = false
