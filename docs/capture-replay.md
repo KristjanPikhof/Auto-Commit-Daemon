@@ -8,6 +8,10 @@ proves the latest observation. `protected=true` means the eligible scope has a
 completed durable checkpoint and no eligible read or stabilization failure.
 It does not mean the work has been committed to the branch.
 
+The worker batches writes and attribute changes to existing files. It skips
+a scan only when every path is the same single-link regular file excluded
+by its last complete scan and Git still ignores it.
+
 Complete polling repairs missed watcher events. An idle worker backs off;
 unchanged scans reuse existing protection evidence. Idle time, stop events,
 and integration hints never trigger a finish.

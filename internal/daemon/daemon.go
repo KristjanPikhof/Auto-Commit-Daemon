@@ -394,11 +394,12 @@ func ignoredWriteBatch(ctx context.Context, repo string, batch map[string]struct
 			return false
 		}
 		rel = filepath.ToSlash(rel)
-		if exclusions[rel] != (skippedPresent{Reason: "gitignore"}) {
+		prior := exclusions[rel].leaf
+		if prior.inode == 0 {
 			return false
 		}
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() {
+		if err != nil || singleLinkLeaf(info) != prior {
 			return false
 		}
 		paths = append(paths, "./"+rel)

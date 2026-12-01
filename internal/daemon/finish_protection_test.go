@@ -456,6 +456,9 @@ func TestIgnoredWritesAndForceAddedEditDuringBurst(t *testing.T) {
 		return v == "true"
 	})
 	before := epoch()
+	if err := os.Chmod(filepath.Join(f.dir, "noise.wal"), 0755); err != nil {
+		t.Fatal(err)
+	}
 	noise, err := os.OpenFile(filepath.Join(f.dir, "noise.wal"), os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -494,7 +497,13 @@ func TestIgnoredWritesAndForceAddedEditDuringBurst(t *testing.T) {
 	if _, err := tracked.WriteAt([]byte("after force-add"), 0); err != nil {
 		t.Fatal(err)
 	}
-	finishProtectionWait(t, func() bool { return finishProtectionHas(t, f, "tracked.wal", "after force-add") })
+	if err := tracked.Chmod(0755); err != nil {
+		t.Fatal(err)
+	}
+	finishProtectionWait(t, func() bool {
+		cp := finishProtectionLatest(t, f)
+		return cp != nil && strings.HasPrefix(finishWorkerGit(t, f.dir, "ls-tree", cp.CommitOID, "tracked.wal"), "100755") && finishProtectionHas(t, f, "tracked.wal", "after force-add")
+	})
 	if cp := finishProtectionLatest(t, f); cp.Reason != state.CheckpointReasonWatch {
 		t.Fatalf("checkpoint reason %q", cp.Reason)
 	}
@@ -508,7 +517,12 @@ func TestIgnoredWriteBatchRequiresPastAndCurrentExclusion(t *testing.T) {
 	if err := os.WriteFile(exclude, []byte("*.tmp\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	skipped := map[string]skippedPresent{"cache.tmp": {Reason: "gitignore"}}
+	leaf := filepath.Join(f.dir, "cache.tmp")
+	info, err := os.Lstat(leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skipped := map[string]skippedPresent{"cache.tmp": {Reason: "gitignore", leaf: singleLinkLeaf(info)}}
 	batch := map[string]struct{}{filepath.Join(f.dir, "cache.tmp"): {}}
 	if !ignoredWriteBatch(t.Context(), f.dir, batch, skipped) {
 		t.Fatal("ignored leaf should stay quiet")
@@ -519,6 +533,16 @@ func TestIgnoredWriteBatchRequiresPastAndCurrentExclusion(t *testing.T) {
 		t.Fatal("one unknown path must wake protection for the batch")
 	}
 	delete(batch, newPath)
+	alias := filepath.Join(f.dir, "eligible")
+	if err := os.Link(leaf, alias); err != nil {
+		t.Fatal(err)
+	}
+	if ignoredWriteBatch(t.Context(), f.dir, batch, skipped) {
+		t.Fatal("ignored hard link can change an eligible alias")
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(exclude, nil, 0600); err != nil {
 		t.Fatal(err)
 	}

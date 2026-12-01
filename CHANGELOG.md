@@ -18,10 +18,9 @@
 
 ### Changed
 
-- ACD batches writes to existing files. It skips a full scan when every file
-  in the batch was excluded by the last scan and Git still ignores it.
-  Edits to tracked files still trigger a scan, as do file creation, deletion,
-  renames, and permission changes.
+- ACD skips full scans for writes and permission changes to files the last
+  scan excluded and Git still ignores. Tracked files, hard links, replaced
+  files, creates, deletes, and renames still trigger protection scans.
 
 - Idle workers no longer write a heartbeat every second. Status checks the
   worker directly, and the supervisor watches for registry changes and exits.

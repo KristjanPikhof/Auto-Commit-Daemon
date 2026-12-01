@@ -551,7 +551,24 @@ type durableBlobBatch struct {
 	bytes int
 }
 
+// An ignored leaf can suppress a watcher wake only while it is the same
+// single-link regular file. A hard-linked alias can change an eligible path.
+type ignoredLeafID struct {
+	device uint64
+	inode  uint64
+}
+
+func singleLinkLeaf(info os.FileInfo) ignoredLeafID {
+	if info != nil && info.Mode().IsRegular() {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink == 1 {
+			return ignoredLeafID{device: uint64(st.Dev), inode: uint64(st.Ino)}
+		}
+	}
+	return ignoredLeafID{}
+}
+
 type skippedPresent struct {
+	leaf   ignoredLeafID
 	Reason string
 	Dir    bool
 }
@@ -795,7 +812,7 @@ func walkLive(ctx context.Context, repoRoot string, opts walkOpts) (map[string]L
 			survivorFiles := make([]candidate, 0, len(fileCands))
 			for j, c := range fileCands {
 				if results[origDirCount+j] {
-					markProtected(c.rel, "gitignore", false)
+					protected[c.rel] = skippedPresent{Reason: "gitignore", leaf: singleLinkLeaf(c.fi)}
 					continue
 				}
 				survivorFiles = append(survivorFiles, c)

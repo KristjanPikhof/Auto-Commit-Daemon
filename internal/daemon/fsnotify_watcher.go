@@ -731,10 +731,11 @@ func (w *FsnotifyWatcher) dispatch(ctx context.Context) {
 			consecutiveErrors = 0
 			w.handleEvent(ev)
 
-			// Only plain writes can wait for batched classification. Keep structural
+			// Writes and attribute changes can wait for batched classification. Keep structural
 			// changes, ignore rules and overflow on the full protection path.
 			if !fullWake {
-				if w.opts.writeBatches != nil && ev.Op == fsnotify.Write && filepath.Base(ev.Name) != ".gitignore" && len(writes) < ignoreCheckBatchSize {
+				leafChange := ev.Op != 0 && ev.Op & ^(fsnotify.Write|fsnotify.Chmod) == 0
+				if w.opts.writeBatches != nil && leafChange && filepath.Base(ev.Name) != ".gitignore" && len(writes) < ignoreCheckBatchSize {
 					writes[ev.Name] = struct{}{}
 				} else {
 					fullWake = true
