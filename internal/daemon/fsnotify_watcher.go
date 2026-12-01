@@ -26,7 +26,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -129,7 +128,7 @@ type FsnotifyOptions struct {
 	Debounce      time.Duration
 	MaxWatches    int
 	WakeFn        func()
-	writeBatches  chan map[string]struct{}
+	writeBatches  chan map[string]fsnotify.Op
 	Logger        *slog.Logger
 	DiagnosticsFn func(WatcherDiagnostics)
 }
@@ -692,7 +691,7 @@ func (w *FsnotifyWatcher) dispatch(ctx context.Context) {
 	tail.Stop()
 	defer tail.Stop()
 	tailArmed := false
-	writes := make(map[string]struct{})
+	writes := make(map[string]fsnotify.Op)
 	fullWake := false
 	flush := func() {
 		if fullWake {
@@ -702,14 +701,16 @@ func (w *FsnotifyWatcher) dispatch(ctx context.Context) {
 			// rather than queueing another full scan for the same noisy file.
 			select {
 			case queued := <-w.opts.writeBatches:
-				maps.Copy(writes, queued)
+				for path, ops := range queued {
+					writes[path] |= ops
+				}
 			default:
 			}
 			if len(writes) > ignoreCheckBatchSize {
 				w.wake()
 			} else {
 				w.opts.writeBatches <- writes // Dispatch is the channel's only sender.
-				writes = make(map[string]struct{})
+				writes = make(map[string]fsnotify.Op)
 			}
 		}
 		clear(writes)
@@ -736,7 +737,7 @@ func (w *FsnotifyWatcher) dispatch(ctx context.Context) {
 			if !fullWake {
 				leafChange := ev.Op != 0 && ev.Op & ^(fsnotify.Write|fsnotify.Chmod) == 0
 				if w.opts.writeBatches != nil && leafChange && filepath.Base(ev.Name) != ".gitignore" && len(writes) < ignoreCheckBatchSize {
-					writes[ev.Name] = struct{}{}
+					writes[ev.Name] |= ev.Op
 				} else {
 					fullWake = true
 					w.wake()

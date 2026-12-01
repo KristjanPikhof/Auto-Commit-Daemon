@@ -18,6 +18,9 @@
 
 ### Changed
 
+- On macOS, reading a protected file during a scan no longer schedules
+  another scan when only the file’s access time changed.
+
 - ACD skips full scans for writes and permission changes to files the last
   scan excluded and Git still ignores. Tracked files, hard links, replaced
   files, creates, deletes, and renames still trigger protection scans.
