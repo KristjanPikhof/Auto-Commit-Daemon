@@ -503,9 +503,9 @@ func applySupervisorWorkerFailure(result *controlResult, worker supervisor.Worke
 	case strings.Contains(worker.LastError, "checkpoint-first setup required"):
 		result.Summary = "ACD could not start because its saved data needs an upgrade."
 		result.NextAction = "Run acd setup to back up and upgrade ACD's saved data. Existing saved work is retained."
-	case strings.Contains(worker.LastError, "acquire repository ownership"):
-		result.Summary = "ACD could not start because an older ACD process is still protecting this repository."
-		result.NextAction = "Run acd on to restart protection."
+	case strings.Contains(worker.LastError, "acquire repository ownership"), worker.LastError == "another process owns the repository lock":
+		result.Summary = "Another process owns this repository’s protection lock."
+		result.NextAction = "Run acd setup to review the runtime handoff."
 	default:
 		result.Summary = "ACD could not restart protection."
 		result.NextAction = "Run `acd on` once. If it still fails, run `acd support logs --lines 100`."
