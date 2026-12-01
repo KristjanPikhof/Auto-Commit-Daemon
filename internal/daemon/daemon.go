@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
+
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/central"
 	checkpointpkg "github.com/KristjanPikhof/Auto-Commit-Daemon/internal/checkpoint"
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/git"
@@ -136,14 +138,17 @@ func Run(ctx context.Context, opts Options) error {
 	}()
 	defer func() { cancelRun(); <-shutdownJoined }()
 	var fsWake <-chan struct{}
-	var writes chan map[string]struct{}
+	var writes chan map[string]fsnotify.Op
 	var exclusions map[string]skippedPresent
+	var readChanges map[string]watchFileStamp
 	var completedExclusions *map[string]skippedPresent
+	var completedReads *map[string]watchFileStamp
 	if opts.FsnotifyEnabled {
 		ch := make(chan struct{}, 1)
 		fsWake = ch
-		writes = make(chan map[string]struct{}, 1)
+		writes = make(chan map[string]fsnotify.Op, 1)
 		completedExclusions = &exclusions
+		completedReads = &readChanges
 		watcher, err := NewFsnotifyWatcher(FsnotifyOptions{
 			RepoPath: opts.RepoPath, GitDir: opts.GitDir, IgnoreChecker: checker,
 			Sensitive: opts.SensitiveMatcher, SafeIgnore: opts.SafeIgnoreMatcher,
@@ -198,6 +203,7 @@ func Run(ctx context.Context, opts Options) error {
 	var submodules map[string]bool
 	protect := func(passCtx context.Context, reason string, maintain bool) (CaptureSummary, error) {
 		exclusions = nil
+		readChanges = nil
 		if opts.OperationGate != nil {
 			opts.OperationGate.RLock()
 			defer opts.OperationGate.RUnlock()
@@ -237,7 +243,7 @@ func Run(ctx context.Context, opts Options) error {
 		sum, captureErr := ProtectWorktree(passCtx, opts.RepoPath, opts.DB, CaptureContext{BranchRef: branch, BaseHead: head}, CaptureOpts{
 			IgnoreChecker: checker, SensitiveMatcher: opts.SensitiveMatcher, SafeIgnoreMatcher: opts.SafeIgnoreMatcher,
 			SubmodulePaths: paths, Trace: tracer, MaxFileBytes: opts.MaxFileBytes, CheckpointStore: &store, WorktreeID: checkpointpkg.WorktreeID(opts.RepoPath),
-			ObservationEpoch: epoch, CheckpointReason: reason, completedExclusions: completedExclusions,
+			ObservationEpoch: epoch, CheckpointReason: reason, completedExclusions: completedExclusions, completedReads: completedReads,
 		})
 		if maintain && now().Unix() >= maintenance.NextAttemptTS {
 			var maintenanceErr error
@@ -350,7 +356,7 @@ func Run(ctx context.Context, opts Options) error {
 				case <-fsWake:
 					reason = state.CheckpointReasonWatch
 				case batch := <-writes:
-					if ignoredWriteBatch(ctx, opts.RepoPath, batch, exclusions) {
+					if quietWatchBatch(ctx, opts.RepoPath, batch, exclusions, readChanges) {
 						continue
 					}
 					reason = state.CheckpointReasonWatch
@@ -383,26 +389,32 @@ func Run(ctx context.Context, opts Options) error {
 	return stopErr
 }
 
-// A prior complete scan must have excluded every leaf. Ask Git once for the
+// Suppress access-time notifications proved by a complete scan. Ask Git once for the
 // batch with a fresh index and rules: a previously ignored file can now
 // be force-added, or a global exclude can change outside the watched tree.
-func ignoredWriteBatch(ctx context.Context, repo string, batch map[string]struct{}, exclusions map[string]skippedPresent) bool {
+func quietWatchBatch(ctx context.Context, repo string, batch map[string]fsnotify.Op, exclusions map[string]skippedPresent, reads map[string]watchFileStamp) bool {
 	paths := make([]string, 0, len(batch))
-	for path := range batch {
+	for path, ops := range batch {
 		rel, err := filepath.Rel(repo, path)
 		if err != nil || !filepath.IsLocal(rel) {
 			return false
 		}
 		rel = filepath.ToSlash(rel)
-		prior := exclusions[rel].leaf
-		if prior.inode == 0 {
+		info, err := os.Lstat(path)
+		if err != nil {
 			return false
 		}
-		info, err := os.Lstat(path)
-		if err != nil || singleLinkLeaf(info) != prior {
+		if stamp, known := reads[rel]; known && ops == fsnotify.Chmod && isAccessOnly(info, stamp) {
+			continue
+		}
+		prior := exclusions[rel].leaf
+		if prior.inode == 0 || singleLinkLeaf(info) != prior {
 			return false
 		}
 		paths = append(paths, "./"+rel)
+	}
+	if len(paths) == 0 {
+		return len(batch) != 0
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, MaxDebounceTail)
 	defer cancel()
@@ -417,7 +429,7 @@ func ignoredWriteBatch(ctx context.Context, repo string, batch map[string]struct
 			return false
 		}
 	}
-	return len(paths) > 0
+	return true
 }
 
 // observeProtectionHead records the literal attachment, including unborn and

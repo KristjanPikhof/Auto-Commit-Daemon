@@ -13,6 +13,8 @@ import (
 	"time"
 
 	checkpointpkg "github.com/KristjanPikhof/Auto-Commit-Daemon/internal/checkpoint"
+	"github.com/fsnotify/fsnotify"
+
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/git"
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/state"
 )
@@ -523,13 +525,13 @@ func TestIgnoredWriteBatchRequiresPastAndCurrentExclusion(t *testing.T) {
 		t.Fatal(err)
 	}
 	skipped := map[string]skippedPresent{"cache.tmp": {Reason: "gitignore", leaf: singleLinkLeaf(info)}}
-	batch := map[string]struct{}{filepath.Join(f.dir, "cache.tmp"): {}}
-	if !ignoredWriteBatch(t.Context(), f.dir, batch, skipped) {
+	batch := map[string]fsnotify.Op{filepath.Join(f.dir, "cache.tmp"): fsnotify.Write}
+	if !quietWatchBatch(t.Context(), f.dir, batch, skipped, nil) {
 		t.Fatal("ignored leaf should stay quiet")
 	}
 	newPath := filepath.Join(f.dir, "new.tmp")
-	batch[newPath] = struct{}{}
-	if ignoredWriteBatch(t.Context(), f.dir, batch, skipped) {
+	batch[newPath] = fsnotify.Write
+	if quietWatchBatch(t.Context(), f.dir, batch, skipped, nil) {
 		t.Fatal("one unknown path must wake protection for the batch")
 	}
 	delete(batch, newPath)
@@ -537,7 +539,7 @@ func TestIgnoredWriteBatchRequiresPastAndCurrentExclusion(t *testing.T) {
 	if err := os.Link(leaf, alias); err != nil {
 		t.Fatal(err)
 	}
-	if ignoredWriteBatch(t.Context(), f.dir, batch, skipped) {
+	if quietWatchBatch(t.Context(), f.dir, batch, skipped, nil) {
 		t.Fatal("ignored hard link can change an eligible alias")
 	}
 	if err := os.Remove(alias); err != nil {
@@ -546,7 +548,7 @@ func TestIgnoredWriteBatchRequiresPastAndCurrentExclusion(t *testing.T) {
 	if err := os.WriteFile(exclude, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if ignoredWriteBatch(t.Context(), f.dir, batch, skipped) {
+	if quietWatchBatch(t.Context(), f.dir, batch, skipped, nil) {
 		t.Fatal("stale ignore rules suppressed a newly eligible write")
 	}
 }
