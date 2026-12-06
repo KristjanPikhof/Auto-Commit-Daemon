@@ -122,6 +122,14 @@ Configure the base URL, model, timeout, and optional CA certificate in
 diff egress have separate approvals. HTTPS is the default. HTTP can expose the
 bearer token and content in transit.
 
+On macOS, a worker can get `OSStatus -26276` while checking an HTTPS
+certificate that works in a terminal. With the default trust settings, ACD
+checks the presented chain and provider hostname against `/etc/ssl/cert.pem`
+in that case. If both checks pass, it reconnects before sending the request.
+The bundle comes from the Mac, so repositories need no setup. Other certificate
+errors stop the request. For a private CA, set `ai.ca_file` in global settings
+to use it across repositories.
+
 ACD rejects redirects, embedded URL credentials, query strings, fragments,
 control characters, and unsupported schemes. Each exchange performs one HTTP
 request with bounded response size and cancellation.

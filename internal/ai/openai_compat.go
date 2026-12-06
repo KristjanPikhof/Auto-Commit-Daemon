@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -306,12 +307,18 @@ func NormalizeOpenAIBaseURL(raw string) (string, error) {
 // defaultOpenAIClient bounds requests and refuses redirects so credentials
 // are not forwarded to another endpoint.
 func defaultOpenAIClient() *http.Client {
-	return &http.Client{
+	client := &http.Client{
 		Timeout: DefaultOpenAITimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+	if runtime.GOOS == "darwin" {
+		if transport, ok := http.DefaultTransport.(*http.Transport); ok {
+			client.Transport = providerTrustTransport{primary: transport, bundle: "/etc/ssl/cert.pem"}
+		}
+	}
+	return client
 }
 
 type openAIMessage struct {
