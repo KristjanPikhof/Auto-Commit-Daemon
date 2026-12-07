@@ -25,6 +25,12 @@
 
 ### Changed
 
+- `acd setup -h` and `acd setup agents -h` list all supported hook integrations
+  and their target config paths, explain behavior for unlisted tools, and
+  normalize `HOME` when shortening paths. Integration setup previews reject
+  symlinked hook targets early, and `acd doctor --repo` detects repo-local
+  harness configs for the requested repository.
+
 - On macOS, Intent can verify a public HTTPS provider against the system CA
   bundle when the native verifier returns an internal error. Repositories
   no longer need a separate CA file for this failure.
