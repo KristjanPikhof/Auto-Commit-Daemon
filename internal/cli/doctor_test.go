@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/ai"
+	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/central"
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/config"
 	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/credentials"
 	gitpkg "github.com/KristjanPikhof/Auto-Commit-Daemon/internal/git"
@@ -1505,6 +1506,7 @@ func TestDoctor_HookLogTailSurfacedForEveryInstalledAdapter(t *testing.T) {
 		path     string
 		template string
 	}{
+		{"antigravity", filepath.Join(home, ".gemini", "config", "hooks.json"), "antigravity/hooks.json"},
 		{"claude-code", filepath.Join(home, ".claude", "settings.json"), "claude-code/settings.snippet.json"},
 		{"codex", filepath.Join(home, ".codex", "hooks.json"), "codex/hooks.json"},
 		{"cursor", filepath.Join(home, ".cursor", "hooks.json"), "cursor/hooks.json"},
@@ -1830,6 +1832,24 @@ func TestJSONDrift_FromVerbatimAntigravitySnippetAndSiblingHooks(t *testing.T) {
 	if note := scanHookBodyDriftAt("antigravity", []byte(`{"acd":{}}`), ""); !strings.Contains(note, "3 lifecycle hook(s)") {
 		t.Fatalf("empty antigravity acd group note=%q", note)
 	}
+
+	// Wrong event shape (flat PostToolUse or nested SessionStart) must report drift.
+	wrongShape := `{"acd":{"SessionStart":[{"matcher":"*","hooks":[{"type":"command","command":"bash -c 'acd internal integration event --harness antigravity --event session_open'"}]}],"PostToolUse":[{"type":"command","command":"bash -c 'acd internal integration event --harness antigravity --event activity'"}],"Stop":[{"type":"command","command":"bash -c 'acd internal integration event --harness antigravity --event activity'"}]}}`
+	if note := scanHookBodyDriftAt("antigravity", []byte(wrongShape), ""); !strings.Contains(note, "2 lifecycle hook(s)") {
+		t.Fatalf("wrong-shape antigravity hooks note=%q", note)
+	}
+
+	// Renamed shared group containing both valid ACD hooks and a user command must not falsely report drift.
+	renamedShared := `{"my-hooks":{"SessionStart":[{"type":"command","command":"bash -c 'acd internal integration event --harness antigravity --event session_open'"}],"PostToolUse":[{"matcher":"write_file","hooks":[{"type":"command","command":"bash -c 'acd internal integration event --harness antigravity --event activity'"},{"type":"command","command":"./scripts/lint.sh"}]}],"Stop":[{"type":"command","command":"bash -c 'acd internal integration event --harness antigravity --event activity'"}]}}`
+	if note := scanHookBodyDriftAt("antigravity", []byte(renamedShared), ""); note != "" {
+		t.Fatalf("renamed shared antigravity group caused false drift: %q", note)
+	}
+
+	// Disabled "acd" group must surface a disabled note.
+	disabled := strings.Replace(string(body), `"SessionStart":`, `"enabled": false, "SessionStart":`, 1)
+	if note := antigravityDisabledHookNote([]byte(disabled)); !strings.Contains(note, `"enabled": false`) {
+		t.Fatalf("disabled antigravity group note=%q", note)
+	}
 }
 
 func TestDoctor_AntigravityInstallAndDrift(t *testing.T) {
@@ -1860,6 +1880,23 @@ func TestDoctor_AntigravityInstallAndDrift(t *testing.T) {
 		t.Fatalf("clean antigravity report=%+v", agy)
 	}
 
+	// Disabled group surfaces warning in doctor.
+	disabled := strings.Replace(string(readSnippet(t, "antigravity/hooks.json")), `"SessionStart":`, `"enabled": false, "SessionStart":`, 1)
+	if err := os.WriteFile(hooksPath, []byte(disabled), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jsonOut.Reset()
+	if err := runDoctor(ctx, &jsonOut, false, "", true); err != nil {
+		t.Fatalf("runDoctor disabled json: %v", err)
+	}
+	if err := json.Unmarshal(jsonOut.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal disabled: %v", err)
+	}
+	agy = findDoctorHarness(t, rep, "antigravity")
+	if !strings.Contains(strings.Join(agy.Notes, "\n"), `"enabled": false`) {
+		t.Fatalf("disabled antigravity report missing note: %+v", agy)
+	}
+
 	// Drift a command and confirm doctor reports remediation.
 	drifted := strings.Replace(string(readSnippet(t, "antigravity/hooks.json")), "--event session_open", "--event activity", 1)
 	if err := os.WriteFile(hooksPath, []byte(drifted), 0o600); err != nil {
@@ -1876,6 +1913,31 @@ func TestDoctor_AntigravityInstallAndDrift(t *testing.T) {
 	notes := strings.Join(agy.Notes, "\n")
 	if !agy.Installed || !strings.Contains(notes, "installed snippet drift") || !strings.Contains(notes, "acd setup --integrations=antigravity") {
 		t.Fatalf("drifted antigravity report=%+v", agy)
+	}
+
+	// Removing global hooks and placing repo-local .agents/hooks.json is detected when --repo points there.
+	if err := os.Remove(hooksPath); err != nil {
+		t.Fatal(err)
+	}
+	repo := makeUnregisteredStartRepo(t)
+	repoHooks := filepath.Join(repo, ".agents", "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(repoHooks), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(repoHooks, readSnippet(t, "antigravity/hooks.json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
+	jsonOut.Reset()
+	if err := runDoctor(context.WithValue(ctx, doctorTargetContextKey{}, repo), &jsonOut, false, "", true); err != nil {
+		t.Fatalf("runDoctor repo-local json: %v", err)
+	}
+	if err := json.Unmarshal(jsonOut.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal repo-local: %v", err)
+	}
+	agy = findDoctorHarness(t, rep, "antigravity")
+	if !agy.Installed || !central.SameRepoPath(filepath.Dir(filepath.Dir(agy.MatchedPath)), repo) {
+		t.Fatalf("repo-local antigravity report=%+v", agy)
 	}
 }
 

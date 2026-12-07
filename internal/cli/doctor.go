@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -213,7 +214,6 @@ func collectDoctorReport(ctx context.Context) (doctorReport, error) {
 	rep.SafeIgnoreEnv = os.Getenv(state.EnvSafeIgnore)
 	rep.SafeIgnoreExtraEnv = os.Getenv(state.EnvSafeIgnoreExtra)
 	rep.SafeIgnoreActive = state.SafeIgnorePatterns()
-	rep.Harnesses = collectDoctorHarnesses()
 
 	roots, err := paths.Resolve()
 	if err != nil {
@@ -225,6 +225,7 @@ func collectDoctorReport(ctx context.Context) (doctorReport, error) {
 			target = wt.Root
 		}
 	}
+	rep.Harnesses = collectDoctorHarnesses(target)
 	if target != "" {
 		rep.AI = collectDoctorAIForRepo(ctx, roots, target)
 	} else {
@@ -295,10 +296,10 @@ func collectDoctorAIForRepo(ctx context.Context, roots paths.Roots, repo string)
 	return doctorAIReport{Provider: provider, Notes: []string{"Credentials are checked by an explicit Intent finish or connection test."}}
 }
 
-func collectDoctorHarnesses() []doctorHarnessReport {
+func collectDoctorHarnesses(targetDir string) []doctorHarnessReport {
 	detected := map[string]bool{}
 	matched := map[string]string{}
-	for _, h := range adapter.DetectInstalled() {
+	for _, h := range adapter.DetectInstalledFromDir(targetDir) {
 		detected[h.Name()] = true
 		if mp, ok := h.MatchedPath(); ok {
 			matched[h.Name()] = mp
@@ -349,6 +350,11 @@ func collectDoctorHarnesses() []doctorHarnessReport {
 				if note := scanHookBodyDriftAt(name, driftBody, hr.MatchedPath); note != "" {
 					hr.Notes = append(hr.Notes, note)
 				}
+				if name == "antigravity" {
+					if note := antigravityDisabledHookNote(driftBody); note != "" {
+						hr.Notes = append(hr.Notes, note)
+					}
+				}
 			}
 		case errors.Is(err, os.ErrNotExist):
 			if detected[name] {
@@ -360,6 +366,11 @@ func collectDoctorHarnesses() []doctorHarnessReport {
 						matchedBodyPath = hr.MatchedPath
 						if note := scanHookBodyDriftAt(name, mb, hr.MatchedPath); note != "" {
 							hr.Notes = append(hr.Notes, note)
+						}
+						if name == "antigravity" {
+							if note := antigravityDisabledHookNote(mb); note != "" {
+								hr.Notes = append(hr.Notes, note)
+							}
 						}
 					}
 				}
@@ -384,6 +395,11 @@ func collectDoctorHarnesses() []doctorHarnessReport {
 						matchedBodyPath = hr.MatchedPath
 						if note := scanHookBodyDriftAt(name, mb, hr.MatchedPath); note != "" {
 							hr.Notes = append(hr.Notes, note)
+						}
+						if name == "antigravity" {
+							if note := antigravityDisabledHookNote(mb); note != "" {
+								hr.Notes = append(hr.Notes, note)
+							}
 						}
 					}
 				}
@@ -572,6 +588,19 @@ func codexStopHasSoftBoundary(command string) bool {
 	return false
 }
 
+type parsedAntigravityHookGroup struct {
+	commands map[string][]string
+	disabled bool
+}
+
+func antigravityDisabledHookNote(body []byte) string {
+	group, ok := extractAntigravityHookGroup(body)
+	if !ok || !group.disabled {
+		return ""
+	}
+	return `antigravity hook group is disabled ("enabled": false); set "enabled": true or remove "enabled" to re-enable ACD hooks`
+}
+
 func countAntigravityStaleLifecycleCommands(body []byte) int {
 	byEvent, ok := extractAntigravityHookCommandsByEvent(body)
 	if !ok {
@@ -594,44 +623,96 @@ func countAntigravityStaleLifecycleCommands(body []byte) int {
 }
 
 func extractAntigravityHookCommandsByEvent(body []byte) (map[string][]string, bool) {
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(body, &top); err != nil {
+	group, ok := extractAntigravityHookGroup(body)
+	if !ok {
 		return nil, false
 	}
+	return group.commands, true
+}
+
+func extractAntigravityHookGroup(body []byte) (parsedAntigravityHookGroup, bool) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		return parsedAntigravityHookGroup{}, false
+	}
 	if len(top) == 0 {
-		return map[string][]string{}, true
+		return parsedAntigravityHookGroup{commands: map[string][]string{}}, true
 	}
 	if raw, ok := top["acd"]; ok {
 		group, ok := parseAntigravityHookGroup(raw)
-		if !ok {
-			return map[string][]string{}, true
+		if ok && (antigravityGroupContainsACD(group.commands) || !anyOtherAntigravityGroupContainsACD(top)) {
+			return group, true
 		}
-		return group, true
+		if !ok && !anyOtherAntigravityGroupContainsACD(top) {
+			return parsedAntigravityHookGroup{commands: map[string][]string{}}, true
+		}
 	}
-	out := make(map[string][]string)
-	for _, raw := range top {
-		group, ok := parseAntigravityHookGroup(raw)
-		if !ok || !antigravityGroupContainsACD(group) {
+	names := make([]string, 0, len(top))
+	for name := range top {
+		if name != "acd" {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	out := parsedAntigravityHookGroup{commands: make(map[string][]string)}
+	matchedGroups := 0
+	disabledGroups := 0
+	for _, name := range names {
+		group, ok := parseAntigravityHookGroup(top[name])
+		if !ok || !antigravityGroupContainsACD(group.commands) {
 			continue
 		}
-		for event, cmds := range group {
-			out[event] = append(out[event], cmds...)
+		matchedGroups++
+		if group.disabled {
+			disabledGroups++
 		}
+		for event, cmds := range group.commands {
+			for _, cmd := range cmds {
+				if isAntigravityACDCommand(cmd) {
+					out.commands[event] = append(out.commands[event], cmd)
+				}
+			}
+		}
+	}
+	if matchedGroups > 0 && disabledGroups == matchedGroups {
+		out.disabled = true
 	}
 	return out, true
 }
 
-func parseAntigravityHookGroup(raw json.RawMessage) (map[string][]string, bool) {
+func anyOtherAntigravityGroupContainsACD(top map[string]json.RawMessage) bool {
+	for name, raw := range top {
+		if name == "acd" {
+			continue
+		}
+		if group, ok := parseAntigravityHookGroup(raw); ok && antigravityGroupContainsACD(group.commands) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseAntigravityHookGroup(raw json.RawMessage) (parsedAntigravityHookGroup, bool) {
 	var group map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &group); err != nil {
-		return nil, false
+		return parsedAntigravityHookGroup{}, false
 	}
-	out := make(map[string][]string)
+	out := parsedAntigravityHookGroup{commands: make(map[string][]string)}
+	if enabledRaw, ok := group["enabled"]; ok {
+		var enabled bool
+		if err := json.Unmarshal(enabledRaw, &enabled); err == nil && !enabled {
+			out.disabled = true
+		}
+	}
 	for event, evRaw := range group {
+		if event == "enabled" {
+			continue
+		}
 		var items []json.RawMessage
 		if err := json.Unmarshal(evRaw, &items); err != nil {
 			continue
 		}
+		grouped := event == "PreToolUse" || event == "PostToolUse"
 		for _, item := range items {
 			var entry struct {
 				Command string `json:"command"`
@@ -642,13 +723,14 @@ func parseAntigravityHookGroup(raw json.RawMessage) (map[string][]string, bool) 
 			if err := json.Unmarshal(item, &entry); err != nil {
 				continue
 			}
-			if c := strings.TrimSpace(entry.Command); c != "" {
-				out[event] = append(out[event], c)
-			}
-			for _, h := range entry.Hooks {
-				if c := strings.TrimSpace(h.Command); c != "" {
-					out[event] = append(out[event], c)
+			if grouped {
+				for _, h := range entry.Hooks {
+					if c := strings.TrimSpace(h.Command); c != "" {
+						out.commands[event] = append(out.commands[event], c)
+					}
 				}
+			} else if c := strings.TrimSpace(entry.Command); c != "" {
+				out.commands[event] = append(out.commands[event], c)
 			}
 		}
 	}
@@ -658,12 +740,22 @@ func parseAntigravityHookGroup(raw json.RawMessage) (map[string][]string, bool) 
 func antigravityGroupContainsACD(group map[string][]string) bool {
 	for _, cmds := range group {
 		for _, cmd := range cmds {
-			if strings.Contains(cmd, "acd ") {
+			if isAntigravityACDCommand(cmd) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func isAntigravityACDCommand(cmd string) bool {
+	return strings.Contains(cmd, "acd internal ") ||
+		strings.Contains(cmd, "acd start") ||
+		strings.Contains(cmd, "acd wake") ||
+		strings.Contains(cmd, "acd stop") ||
+		strings.Contains(cmd, "acd flush") ||
+		strings.Contains(cmd, "acd touch") ||
+		strings.Contains(cmd, "acd hook-")
 }
 
 func countCursorStaleLifecycleCommands(body []byte) int {
