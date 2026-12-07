@@ -25,9 +25,11 @@ The integration ignores repositories where ACD protection is off. This check is
 read-only and happens before ACD opens repository state or contacts a worker.
 
 If a host launcher runs Antigravity with an isolated config directory instead of
-`~/.gemini/config/`, link its `hooks.json` to `~/.gemini/config/hooks.json` or
-merge the `"acd"` block into that directory's `hooks.json`. Use `acd doctor` for
-drift and `acd uninstall --dry-run` for safe removal.
+`~/.gemini/config/`, keep `~/.gemini/config/hooks.json` as a regular file and
+link the isolated file to it (`ln -s ~/.gemini/config/hooks.json
+<isolated-config-dir>/hooks.json`), or merge the `"acd"` block directly into
+that directory's `hooks.json`. Use `acd doctor` for drift and
+`acd uninstall --dry-run` for safe removal.
 
 ## Recommended agent instructions
 

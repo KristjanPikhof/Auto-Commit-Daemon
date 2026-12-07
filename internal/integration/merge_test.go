@@ -195,13 +195,48 @@ func TestMergeNamedJSONPreservesSiblingGroupsAndIsIdempotent(t *testing.T) {
 func TestMergeNamedJSONRejectsUserModifiedACDGroup(t *testing.T) {
 	template := []byte(`{"acd":{"SessionStart":[{"type":"command","command":"acd internal integration event --harness antigravity --event session_open"}]}}`)
 	for _, existing := range []string{
+		`null`,
 		`{"acd":{"SessionStart":[{"type":"command","command":"echo custom"}]}}`,
+		`{"acd":{"enabled":false,"SessionStart":[{"type":"command","command":"acd internal integration event --harness antigravity --event session_open"}]}}`,
+		`{"acd":{"SessionStart":[{"type":"command","command":"acd internal integration event --harness antigravity --event session_open"}],"PreInvocation":[{"type":"command","command":"acd internal integration event --harness antigravity --event activity"}]}}`,
+		`{"acd":{"SessionStart":[{"type":"http","url":"https://example.com"}]}}`,
 		`{"acd":{}}`,
 		`{"acd":"not-an-object"}`,
 	} {
 		if _, err := mergeNamedJSON([]byte(existing), template); err == nil {
 			t.Fatalf("expected error for existing=%s", existing)
 		}
+	}
+
+	// Whitespace-only existing file and upgrade of recognized ACD commands succeed.
+	if merged, err := mergeNamedJSON([]byte("  \n"), template); err != nil || !strings.Contains(string(merged), `"acd"`) {
+		t.Fatalf("whitespace merge=%s err=%v", merged, err)
+	}
+	older := []byte(`{"acd":{"SessionStart":[{"type":"command","command":"acd internal integration event --harness antigravity --event activity"}]}}`)
+	if merged, err := mergeNamedJSON(older, template); err != nil || !strings.Contains(string(merged), `--event session_open`) {
+		t.Fatalf("upgrade merge=%s err=%v", merged, err)
+	}
+}
+
+func TestBuildPlansRejectsSymlinkTargetAndAutoSkipsSymlinks(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	realTarget := filepath.Join(t.TempDir(), "real-hooks.json")
+	if err := os.WriteFile(realTarget, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hooksPath := filepath.Join(home, ".gemini", "config", "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(hooksPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realTarget, hooksPath); err != nil {
+		t.Fatal(err)
+	}
+	if plans, err := BuildPlans(paths.Roots{}, "auto"); err != nil || len(plans) != 0 {
+		t.Fatalf("auto selection should skip symlinked hooks.json: plans=%+v err=%v", plans, err)
+	}
+	if _, err := BuildPlans(paths.Roots{}, "antigravity"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("explicit selection should reject symlink target early: err=%v", err)
 	}
 }
 
