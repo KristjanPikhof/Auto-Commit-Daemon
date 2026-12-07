@@ -47,6 +47,7 @@ type integrationEvent struct {
 }
 
 var supportedIntegrationHarnesses = map[string]struct{}{
+	"antigravity": {},
 	"claude-code": {},
 	"codex":       {},
 	"cursor":      {},
@@ -70,7 +71,7 @@ func newInternalIntegrationEventCmd() *cobra.Command {
 		Args:   cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			event.Repo, _ = cmd.Flags().GetString("repo")
-			return runIntegrationEvent(cmd.Context(), cmd.InOrStdin(), event)
+			return runIntegrationEventWithOutput(cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout(), event, sendInternalHint)
 		},
 	}
 	cmd.Flags().StringVar(&event.Harness, "harness", "", "Integration name")
@@ -89,11 +90,21 @@ func runIntegrationEvent(ctx context.Context, in io.Reader, event integrationEve
 type integrationHintSender func(context.Context, string) error
 
 func runIntegrationEventWithSender(ctx context.Context, in io.Reader, event integrationEvent, send integrationHintSender) error {
+	return runIntegrationEventWithOutput(ctx, in, nil, event, send)
+}
+
+func runIntegrationEventWithOutput(ctx context.Context, in io.Reader, out io.Writer, event integrationEvent, send integrationHintSender) error {
 	if _, ok := supportedIntegrationHarnesses[event.Harness]; !ok {
 		return fmt.Errorf("acd internal integration event: unsupported harness %q", event.Harness)
 	}
 	if _, ok := supportedIntegrationEvents[event.Kind]; !ok {
 		return fmt.Errorf("acd internal integration event: unsupported event %q", event.Kind)
+	}
+	// Antigravity expects every hook command to return a JSON object on stdout.
+	if event.Harness == "antigravity" && out != nil {
+		defer func() {
+			_, _ = io.WriteString(out, "{}\n")
+		}()
 	}
 
 	normalized, err := normalizeIntegrationEvent(in, event)
@@ -117,14 +128,17 @@ func normalizeIntegrationEvent(in io.Reader, event integrationEvent) (integratio
 	event.Repo = strings.TrimSpace(event.Repo)
 	event.SessionID = strings.TrimSpace(event.SessionID)
 
-	if event.Repo == "" && (event.Harness == "codex" || event.Harness == "cursor") {
+	if event.Repo == "" && (event.Harness == "codex" || event.Harness == "cursor" || event.Harness == "antigravity") {
 		payload, err := decodeHookStdinPayload(in, "acd internal integration event")
 		if err != nil {
 			return event, err
 		}
-		if event.Harness == "cursor" {
+		switch event.Harness {
+		case "cursor":
 			event.Repo, err = resolveCursorIntegrationRepo(payload)
-		} else {
+		case "antigravity":
+			event.Repo, err = resolveAntigravityIntegrationRepo(payload)
+		default:
 			event.Repo, err = integrationPayloadRepo(payload)
 		}
 		if err != nil {
@@ -175,6 +189,53 @@ func resolveCursorIntegrationRepo(payload map[string]any) (string, error) {
 		return "", err
 	} else if cwd != "" {
 		return canonicalHookPath(cwd), nil
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("acd internal integration event: get working directory\nDetails: %w", err)
+	}
+	return canonicalHookPath(wd), nil
+}
+
+func resolveAntigravityIntegrationRepo(payload map[string]any) (string, error) {
+	cwd, err := integrationPayloadRepo(payload)
+	if err != nil {
+		return "", err
+	}
+	cwd = strings.TrimSpace(cwd)
+	if cwd != "" {
+		if candidate, gitErr := nearestGitMarkerRoot(cwd); gitErr == nil && candidate != "" {
+			return candidate, nil
+		}
+	}
+	firstWorkspace := ""
+	if raw, present := payload["workspacePaths"]; present && raw != nil {
+		roots, ok := raw.([]any)
+		if !ok {
+			return "", errors.New("acd internal integration event: workspacePaths must be an array")
+		}
+		for _, item := range roots {
+			root, ok := item.(string)
+			if !ok || strings.TrimSpace(root) == "" {
+				continue
+			}
+			root, err := validateHookEmitScalar("workspacePaths", root, "acd internal integration event")
+			if err != nil {
+				return "", err
+			}
+			if firstWorkspace == "" {
+				firstWorkspace = root
+			}
+			if candidate, gitErr := nearestGitMarkerRoot(root); gitErr == nil && candidate != "" {
+				return candidate, nil
+			}
+		}
+	}
+	if cwd != "" {
+		return canonicalHookPath(cwd), nil
+	}
+	if firstWorkspace != "" {
+		return canonicalHookPath(firstWorkspace), nil
 	}
 	wd, err := os.Getwd()
 	if err != nil {
