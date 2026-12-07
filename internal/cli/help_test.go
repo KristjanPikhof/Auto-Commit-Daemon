@@ -5,6 +5,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/KristjanPikhof/Auto-Commit-Daemon/internal/adapter"
 )
 
 func TestMajorCommandHelpIncludesWorkflowExamples(t *testing.T) {
@@ -12,7 +14,8 @@ func TestMajorCommandHelpIncludesWorkflowExamples(t *testing.T) {
 		command string
 		want    []string
 	}{
-		{"setup", []string{"acd setup --dry-run", "--non-interactive", "--integrations"}},
+		{"setup", []string{"acd setup --dry-run", "--non-interactive", "--integrations", "Supported hook integrations"}},
+		{"setup agents", []string{"Supported hook integrations", "--integrations=auto", "--integrations=none", "Tools not listed above", "~/.gemini/config/hooks.json", "acd setup agents --integrations=antigravity --yes"}},
 		{"status", []string{"current changes are protected", "exact next command", "--repo"}},
 		{"on", []string{"Start saving changes", "offline defaults", "saves the current files", "acd finish", "--repo"}},
 		{"off", []string{"confirm the final save", "protection stays on", "--force"}},
@@ -72,7 +75,7 @@ func TestHistoryRewriteExplainsExplicitSavedPlanWorkflow(t *testing.T) {
 
 func TestCanonicalHelpIsCompleteAndPlain(t *testing.T) {
 	commands := []string{
-		"setup", "status", "on", "off", "list", "finish", "history",
+		"setup", "setup agents", "status", "on", "off", "list", "finish", "history",
 		"history activity", "history explain", "history rewrite", "restore", "doctor", "uninstall",
 		"config", "config get", "config set", "config edit", "config reset", "config credentials",
 		"config credentials set", "config credentials status", "config credentials remove",
@@ -123,6 +126,34 @@ func TestCanonicalAdvancedHelpDoesNotRecommendHiddenAliases(t *testing.T) {
 				t.Errorf("%s help recommends hidden alias %q:\n%s", test.command, hidden, help)
 			}
 		}
+	}
+}
+
+func TestSetupHelpListsAllSupportedIntegrations(t *testing.T) {
+	for _, cmdPath := range []string{"setup", "setup agents"} {
+		help := commandHelp(t, cmdPath)
+		for _, name := range adapter.Names() {
+			if !strings.Contains(help, name) {
+				t.Errorf("%s help missing supported integration %q:\n%s", cmdPath, name, help)
+			}
+		}
+	}
+	agentsHelp := commandHelp(t, "setup agents")
+	for _, name := range adapter.Names() {
+		harness, ok := adapter.Lookup(name)
+		if !ok {
+			t.Fatalf("missing adapter %q", name)
+		}
+		target := homeShort(harness.ConfigPath())
+		if !strings.Contains(agentsHelp, target) {
+			t.Errorf("setup agents help missing target path %q for %s:\n%s", target, name, agentsHelp)
+		}
+	}
+
+	// Trailing slash in HOME must still shorten target paths to ~/.
+	t.Setenv("HOME", t.TempDir()+"/")
+	if help := commandHelp(t, "setup agents"); !strings.Contains(help, "~/.gemini/config/hooks.json") {
+		t.Errorf("setup agents help failed to shorten HOME with trailing slash:\n%s", help)
 	}
 }
 

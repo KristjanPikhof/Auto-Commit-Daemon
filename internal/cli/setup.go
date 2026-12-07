@@ -83,23 +83,27 @@ func newSetupCommand(initCompat bool) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   use,
 		Short: "Safely install or upgrade ACD",
-		Long: `Review an installation or upgrade plan before changing anything.
-Setup installs ACD, starts background protection, and configures integrations.
-It can undo the installation if an apply step fails.
+		Long: fmt.Sprintf(`Review an installation or upgrade plan before changing anything.
+Setup installs ACD, starts background protection, and merges optional
+coding-tool hooks. If an apply step fails, setup rolls back.
 
 Use --dry-run to preview the plan. Fresh setup uses Local mode, which works
-without credentials or network access.
-Git commits are created only when you run acd finish. Intent mode and AI
-provider settings are optional.
+without credentials or network access. Git commits are created only when you
+run acd finish. Intent mode and AI provider settings are optional.
+
+Supported hook integrations (--integrations):
+  %s
+  (default "auto" updates existing hook files; use "none" to skip hooks)
 
 After installation, interactive setup asks separately whether to protect the
 current repository. You can also run acd on in each repository.
-Run acd setup agents for guided hooks and agent instructions.
+Run acd setup agents for guided hooks, target paths, and agent instructions.
 On macOS, run setup from the terminal or coding tool that should own the
-background service. Full Disk Access is not required.`,
+background service. Full Disk Access is not required.`, strings.Join(adapter.Names(), ", ")),
 		Example: `  acd setup
   acd setup agents
   acd setup --dry-run
+  acd setup --integrations=antigravity --dry-run
   acd setup --yes --non-interactive --expect-plan sha256:...`,
 		Args:         cobra.RangeArgs(0, 1),
 		SilenceUsage: true,
@@ -137,7 +141,7 @@ background service. Full Disk Access is not required.`,
 	cmd.Flags().BoolVar(&yes, "yes", false, "Apply the reviewed setup plan")
 	cmd.Flags().BoolVar(&nonInteractive, "non-interactive", false, "Disable prompts; requires --yes")
 	cmd.Flags().StringVar(&expectedPlan, "expect-plan", "", "Apply only the plan with this ID")
-	cmd.Flags().StringVar(&integrations, "integrations", "auto", "Coding-tool integrations: auto, none, or a comma-separated list")
+	cmd.Flags().StringVar(&integrations, "integrations", "auto", integrationsFlagUsage())
 	cmd.Flags().BoolVar(&rawFlag, "raw", false, "Compatibility: print a harness snippet without instructions")
 	cmd.Flags().StringVar(&onboarding.Strategy, "strategy", "", "First setup: local (default) or intent")
 	_ = cmd.Flags().MarkHidden("experience")
