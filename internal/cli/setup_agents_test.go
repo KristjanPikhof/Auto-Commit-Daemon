@@ -253,8 +253,21 @@ func TestSetupAgentsEOFAndDetectionBeforeHooksExist(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if names := detectedAgentTools(); !strings.Contains(strings.Join(names, ","), "codex") {
+	if err := os.MkdirAll(filepath.Join(home, ".gemini"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if names := strings.Join(detectedAgentTools(), ","); strings.Contains(names, "antigravity") {
+		t.Fatalf("bare ~/.gemini without config/ should not detect antigravity: %v", names)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".gemini", "config"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	names := strings.Join(detectedAgentTools(), ",")
+	if !strings.Contains(names, "codex") {
 		t.Fatalf("new Codex install was not detected: %v", names)
+	}
+	if !strings.Contains(names, "antigravity") {
+		t.Fatalf("new Antigravity install was not detected: %v", names)
 	}
 	var out bytes.Buffer
 	if _, err := agentSetupAnswer(bufio.NewReader(strings.NewReader("")), &out, "Apply?", "N"); err == nil {

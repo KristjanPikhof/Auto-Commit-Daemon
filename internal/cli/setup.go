@@ -33,6 +33,9 @@ type harnessSnippet struct {
 }
 
 var harnessSnippets = map[string]harnessSnippet{
+	// antigravity ships the full ~/.gemini/config/hooks.json named-group body
+	// (strict JSON), same pattern as codex and cursor.
+	"antigravity": {"antigravity/hooks.json", "//"},
 	"claude-code": {"claude-code/settings.snippet.json", "//"},
 	// codex points at `codex/hooks.json` (not `*.snippet.json`) by design:
 	// `~/.codex/hooks.json` is consumed verbatim by Codex and must be strict

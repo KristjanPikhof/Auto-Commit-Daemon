@@ -18,6 +18,7 @@ func TestDetectInstalled_UnifiedEventSignatures(t *testing.T) {
 		path string
 		body string
 	}{
+		{"antigravity", ".gemini/config/hooks.json", `{"acd":{"PostToolUse":[{"matcher":"write_file","hooks":[{"type":"command","command":"acd internal integration event --harness antigravity --event activity"}]}]}}`},
 		{"claude-code", ".claude/settings.json", `{"hooks":{"PreToolUse":[{"hooks":[{"command":"acd internal integration event --harness claude-code --event activity"}]}]}}`},
 		{"codex", ".codex/hooks.json", `{"hooks":{"PreToolUse":[{"hooks":[{"command":"acd internal integration event --harness codex --event activity"}]}]}}`},
 		{"cursor", ".cursor/hooks.json", `{"version":1,"hooks":{"postToolUse":[{"command":"acd internal integration event --harness cursor --event activity"}]}}`},
@@ -98,7 +99,7 @@ func TestDetectInstalled_IgnoresUnmanagedConfig(t *testing.T) {
 }
 
 func TestNamesIncludesSupportedHarnessesInOrder(t *testing.T) {
-	want := []string{"claude-code", "codex", "cursor", "opencode", "pi", "shell"}
+	want := []string{"antigravity", "claude-code", "codex", "cursor", "opencode", "pi", "shell"}
 	got := Names()
 	if len(got) != len(want) {
 		t.Fatalf("Names len=%d, want %d: %#v", len(got), len(want), got)
@@ -107,6 +108,61 @@ func TestNamesIncludesSupportedHarnessesInOrder(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("Names[%d]=%q, want %q", i, got[i], want[i])
 		}
+	}
+}
+
+func TestDetectInstalled_AntigravityGlobalAndRepoLocal(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	// Unrelated user hooks in ~/.gemini/config/hooks.json must not register ACD.
+	globalHooks := filepath.Join(home, ".gemini", "config", "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(globalHooks), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(globalHooks, []byte(`{"lint-checker":{"PostToolUse":[{"matcher":"run_command","hooks":[{"type":"command","command":"./lint.sh"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := DetectInstalled(); len(got) != 0 {
+		t.Fatalf("unrelated antigravity hooks detected: %#v", got)
+	}
+
+	// Manually placed repo-local .agents/hooks.json is detected from that repo,
+	// while ConfigPath remains the canonical user-scoped path.
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	repoHooks := filepath.Join(repo, ".agents", "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(repoHooks), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	acdBody := `{"acd":{"SessionStart":[{"type":"command","command":"bash -c 'acd internal integration event --harness antigravity --event session_open'"}]}}`
+	if err := os.WriteFile(repoHooks, []byte(acdBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := DetectInstalledFromDir(repo)
+	if len(got) != 1 || got[0].Name() != "antigravity" {
+		t.Fatalf("DetectInstalledFromDir=%#v, want antigravity", got)
+	}
+	if got[0].ConfigPath() != globalHooks {
+		t.Fatalf("ConfigPath=%q, want %q", got[0].ConfigPath(), globalHooks)
+	}
+	matched, ok := got[0].MatchedPath()
+	if !ok || matched != repoHooks {
+		t.Fatalf("MatchedPath=(%q,%v), want (%q,true)", matched, ok, repoHooks)
+	}
+
+	// Installing at the canonical user-scoped path takes precedence over repo-local.
+	if err := os.WriteFile(globalHooks, []byte(acdBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got = DetectInstalledFromDir(repo)
+	if len(got) != 1 || got[0].Name() != "antigravity" {
+		t.Fatalf("DetectInstalledFromDir global=%#v, want antigravity", got)
+	}
+	if matched, ok := got[0].MatchedPath(); !ok || matched != globalHooks {
+		t.Fatalf("global MatchedPath=(%q,%v), want (%q,true)", matched, ok, globalHooks)
 	}
 }
 

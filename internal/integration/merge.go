@@ -59,9 +59,14 @@ type RemovalPlan struct {
 }
 
 var templateFiles = map[string]string{
+	"antigravity": "antigravity/hooks.json",
 	"claude-code": "claude-code/settings.snippet.json", "codex": "codex/hooks.json", "cursor": "cursor/hooks.json",
 	"opencode": "opencode/hooks.snippet.yaml", "pi": "pi/hooks.snippet.yaml",
 	"shell": "shell/zshrc.snippet.sh",
+}
+
+func usesNamedJSONHookGroups(name string) bool {
+	return name == "antigravity"
 }
 
 func BuildPlans(roots paths.Roots, selection string) ([]Plan, error) {
@@ -97,7 +102,11 @@ func BuildPlans(roots paths.Roots, selection string) ([]Plan, error) {
 		var after []byte
 		if filepath.Ext(target) == ".json" {
 			format = "json"
-			after, err = mergeJSON(before, templateBody)
+			if usesNamedJSONHookGroups(name) {
+				after, err = mergeNamedJSON(before, templateBody)
+			} else {
+				after, err = mergeJSON(before, templateBody)
+			}
 		} else {
 			after, err = mergeText(before, templateBody, name)
 		}
@@ -195,6 +204,47 @@ func mergeJSON(existing, templateBody []byte) ([]byte, error) {
 				source[key] = value
 			}
 		}
+	}
+	body, err := json.MarshalIndent(source, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(body, '\n'), nil
+}
+
+// mergeNamedJSON merges harnesses whose hooks.json places named hook groups at
+// the top level (e.g. Antigravity's {"acd": { ... }}). Sibling named groups are
+// preserved verbatim; an existing entry under an ACD group key is replaced only
+// when every command inside it is a recognized ACD command.
+func mergeNamedJSON(existing, templateBody []byte) ([]byte, error) {
+	var source map[string]any
+	if len(existing) == 0 {
+		source = map[string]any{}
+	} else if err := json.Unmarshal(existing, &source); err != nil {
+		return nil, fmt.Errorf("existing file is invalid JSON: %w", err)
+	}
+	var desired map[string]any
+	if err := json.Unmarshal(templateBody, &desired); err != nil {
+		return nil, err
+	}
+	for groupName, desiredGroup := range desired {
+		if existingGroup, exists := source[groupName]; exists {
+			if digestJSONValue(existingGroup) != digestJSONValue(desiredGroup) {
+				if _, isObject := existingGroup.(map[string]any); !isObject {
+					return nil, fmt.Errorf("ambiguous or user-modified entry under %q", groupName)
+				}
+				commands := commandStrings(existingGroup)
+				if len(commands) == 0 {
+					return nil, fmt.Errorf("ambiguous or user-modified entry under %q", groupName)
+				}
+				for _, command := range commands {
+					if !knownACDCommand(command) {
+						return nil, fmt.Errorf("ambiguous or user-modified entry under %q", groupName)
+					}
+				}
+			}
+		}
+		source[groupName] = desiredGroup
 	}
 	body, err := json.MarshalIndent(source, "", "  ")
 	if err != nil {
@@ -390,12 +440,20 @@ func BuildRemovalPlans(ownershipPath string) ([]RemovalPlan, error) {
 				return nil, fmt.Errorf("integration: legacy owned file was modified: %s", target)
 			}
 			if filepath.Ext(target) == ".json" {
-				after, err = removeLegacyJSON(before)
+				if usesNamedJSONHookGroups(owned.Name) {
+					after, err = removeLegacyNamedJSON(before)
+				} else {
+					after, err = removeLegacyJSON(before)
+				}
 			} else {
 				after, err = removeLegacyText(before, owned.Name)
 			}
 		} else if filepath.Ext(target) == ".json" {
-			after, err = removeJSON(before, owned.Elements)
+			if usesNamedJSONHookGroups(owned.Name) {
+				after, err = removeNamedJSON(before, owned.Elements)
+			} else {
+				after, err = removeJSON(before, owned.Elements)
+			}
 		} else {
 			after, err = removeText(before, owned.Name, owned.Elements)
 		}
@@ -497,6 +555,50 @@ func removeJSON(body []byte, owned []OwnedElement) ([]byte, error) {
 	return append(out, '\n'), nil
 }
 
+func removeLegacyNamedJSON(body []byte) ([]byte, error) {
+	var source map[string]any
+	if err := json.Unmarshal(body, &source); err != nil {
+		return nil, err
+	}
+	for groupName, raw := range source {
+		commands := commandStrings(raw)
+		if len(commands) == 0 {
+			continue
+		}
+		allOwned := true
+		for _, command := range commands {
+			if !strings.Contains(command, "acd internal ") {
+				allOwned = false
+				break
+			}
+		}
+		if allOwned {
+			delete(source, groupName)
+		}
+	}
+	out, err := json.MarshalIndent(source, "", "  ")
+	return append(out, '\n'), err
+}
+
+func removeNamedJSON(body []byte, owned []OwnedElement) ([]byte, error) {
+	var source map[string]any
+	if err := json.Unmarshal(body, &source); err != nil {
+		return nil, err
+	}
+	for _, element := range owned {
+		value, ok := source[element.Event]
+		if !ok || digestJSONValue(value) != element.Digest {
+			return nil, fmt.Errorf("integration: owned JSON entry %q was modified or removed", element.Event)
+		}
+		delete(source, element.Event)
+	}
+	out, err := json.MarshalIndent(source, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
 func removeText(body []byte, name string, owned []OwnedElement) ([]byte, error) {
 	start := "# >>> acd managed v1 " + name
 	end := "# <<< acd managed v1 " + name
@@ -522,6 +624,18 @@ func ownedElements(format string, templateBody []byte, name string) ([]OwnedElem
 		var document map[string]any
 		if err := json.Unmarshal(templateBody, &document); err != nil {
 			return nil, err
+		}
+		if usesNamedJSONHookGroups(name) {
+			groups := make([]string, 0, len(document))
+			for group := range document {
+				groups = append(groups, group)
+			}
+			sort.Strings(groups)
+			elements := make([]OwnedElement, 0, len(groups))
+			for _, group := range groups {
+				elements = append(elements, OwnedElement{Event: group, Digest: digestJSONValue(document[group])})
+			}
+			return elements, nil
 		}
 		hooks, _ := document["hooks"].(map[string]any)
 		var elements []OwnedElement

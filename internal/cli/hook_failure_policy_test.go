@@ -9,6 +9,7 @@ import (
 
 func TestHookTemplatesUseFailOpenUnifiedEvents(t *testing.T) {
 	files := []string{
+		"antigravity/hooks.json",
 		"pi/hooks.snippet.yaml",
 		"opencode/hooks.snippet.yaml",
 		"claude-code/settings.snippet.json",
