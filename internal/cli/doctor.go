@@ -434,6 +434,7 @@ func codexLegacyJSONManagedKeyNote(path string) string {
 // destructive) form first, then the full-overwrite form as an alternative so
 // users with custom hooks are not surprised by silent config loss.
 var driftRemediationCommands = map[string]string{
+	"antigravity": "acd setup --integrations=antigravity",
 	"claude-code": "acd setup --integrations=claude-code",
 	"codex":       "acd setup --integrations=codex",
 	"cursor":      "acd setup --integrations=cursor",
@@ -446,6 +447,8 @@ var driftRemediationCommands = map[string]string{
 func scanHookBodyDriftAt(name string, body []byte, matchedPath string) string {
 	var stale int
 	switch name {
+	case "antigravity":
+		stale = countAntigravityStaleLifecycleCommands(body)
 	case "claude-code", "codex":
 		stale = countJSONActiveHookDrift(name, body)
 	case "cursor":
@@ -475,6 +478,14 @@ func scanHookBodyDriftAt(name string, body []byte, matchedPath string) string {
 		return fmt.Sprintf("installed snippet drift: %d lifecycle hook(s) missing the canonical command; reinstall via acd setup %s --raw", stale, name)
 	}
 	return fmt.Sprintf("installed snippet drift: %d lifecycle hook(s) missing the canonical command; reinstall via %s", stale, cmd)
+}
+
+// antigravityLifecycleEvents maps Antigravity hook events to the normalized
+// integration event each command must invoke.
+var antigravityLifecycleEvents = map[string]string{
+	"SessionStart": "session_open",
+	"PostToolUse":  "activity",
+	"Stop":         "activity",
 }
 
 // cursorLifecycleEvents maps Cursor hook events to the normalized integration
@@ -561,6 +572,100 @@ func codexStopHasSoftBoundary(command string) bool {
 	return false
 }
 
+func countAntigravityStaleLifecycleCommands(body []byte) int {
+	byEvent, ok := extractAntigravityHookCommandsByEvent(body)
+	if !ok {
+		return 0
+	}
+	stale := 0
+	for event, want := range antigravityLifecycleEvents {
+		cmds := byEvent[event]
+		if len(cmds) == 0 {
+			stale++
+			continue
+		}
+		for _, cmd := range cmds {
+			if !integrationEventCommandOK("antigravity", want, cmd) {
+				stale++
+			}
+		}
+	}
+	return stale
+}
+
+func extractAntigravityHookCommandsByEvent(body []byte) (map[string][]string, bool) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		return nil, false
+	}
+	if len(top) == 0 {
+		return map[string][]string{}, true
+	}
+	if raw, ok := top["acd"]; ok {
+		group, ok := parseAntigravityHookGroup(raw)
+		if !ok {
+			return map[string][]string{}, true
+		}
+		return group, true
+	}
+	out := make(map[string][]string)
+	for _, raw := range top {
+		group, ok := parseAntigravityHookGroup(raw)
+		if !ok || !antigravityGroupContainsACD(group) {
+			continue
+		}
+		for event, cmds := range group {
+			out[event] = append(out[event], cmds...)
+		}
+	}
+	return out, true
+}
+
+func parseAntigravityHookGroup(raw json.RawMessage) (map[string][]string, bool) {
+	var group map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &group); err != nil {
+		return nil, false
+	}
+	out := make(map[string][]string)
+	for event, evRaw := range group {
+		var items []json.RawMessage
+		if err := json.Unmarshal(evRaw, &items); err != nil {
+			continue
+		}
+		for _, item := range items {
+			var entry struct {
+				Command string `json:"command"`
+				Hooks   []struct {
+					Command string `json:"command"`
+				} `json:"hooks"`
+			}
+			if err := json.Unmarshal(item, &entry); err != nil {
+				continue
+			}
+			if c := strings.TrimSpace(entry.Command); c != "" {
+				out[event] = append(out[event], c)
+			}
+			for _, h := range entry.Hooks {
+				if c := strings.TrimSpace(h.Command); c != "" {
+					out[event] = append(out[event], c)
+				}
+			}
+		}
+	}
+	return out, true
+}
+
+func antigravityGroupContainsACD(group map[string][]string) bool {
+	for _, cmds := range group {
+		for _, cmd := range cmds {
+			if strings.Contains(cmd, "acd ") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func countCursorStaleLifecycleCommands(body []byte) int {
 	byEvent, ok := extractCursorHookCommandsByEvent(body)
 	if !ok {
@@ -638,6 +743,12 @@ func extractCursorHookCommandsByEvent(body []byte) (map[string][]string, bool) {
 // tool.after.* and concatenate the `bash: |` block bodies.
 func extractActiveHookBodies(name string, body []byte) []string {
 	switch name {
+	case "antigravity":
+		byEvent, ok := extractAntigravityHookCommandsByEvent(body)
+		if !ok {
+			return nil
+		}
+		return byEvent["PostToolUse"]
 	case "claude-code", "codex":
 		return extractJSONHookBodies(body, []string{"PreToolUse", "PostToolUse"})
 	case "cursor":

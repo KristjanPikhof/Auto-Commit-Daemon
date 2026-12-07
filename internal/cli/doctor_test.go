@@ -1794,6 +1794,91 @@ func TestDriftRemediation_CursorCanonicalPath(t *testing.T) {
 	}
 }
 
+func TestJSONDrift_FromVerbatimAntigravitySnippetAndSiblingHooks(t *testing.T) {
+	body := readSnippet(t, "antigravity/hooks.json")
+	if note := scanHookBodyDriftAt("antigravity", body, ""); note != "" {
+		t.Fatalf("verbatim antigravity snippet should not report drift, got %q", note)
+	}
+	if bodies := extractActiveHookBodies("antigravity", body); len(bodies) != 1 || !activeHookBodyHasStartWake("antigravity", bodies[0]) {
+		t.Fatalf("unexpected antigravity active hook bodies: %#v", bodies)
+	}
+
+	// Unrelated sibling named hooks in ~/.gemini/config/hooks.json must not
+	// trigger false drift warnings.
+	var merged map[string]any
+	if err := json.Unmarshal(body, &merged); err != nil {
+		t.Fatal(err)
+	}
+	merged["lint-checker"] = map[string]any{
+		"PostToolUse": []any{map[string]any{
+			"matcher": "run_command",
+			"hooks":   []any{map[string]any{"type": "command", "command": "./scripts/lint.sh"}},
+		}},
+	}
+	withSibling, err := json.Marshal(merged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if note := scanHookBodyDriftAt("antigravity", withSibling, ""); note != "" {
+		t.Fatalf("sibling user hook caused false drift: %q", note)
+	}
+
+	drifted := strings.Replace(string(body), "--event activity", "--event inactive", 1)
+	if note := scanHookBodyDriftAt("antigravity", []byte(drifted), ""); !strings.Contains(note, "installed snippet drift") || !strings.Contains(note, "acd setup --integrations=antigravity") {
+		t.Fatalf("drifted antigravity hooks note=%q", note)
+	}
+	if note := scanHookBodyDriftAt("antigravity", []byte(`{"acd":{}}`), ""); !strings.Contains(note, "3 lifecycle hook(s)") {
+		t.Fatalf("empty antigravity acd group note=%q", note)
+	}
+}
+
+func TestDoctor_AntigravityInstallAndDrift(t *testing.T) {
+	_ = withIsolatedHome(t)
+	ctx := context.Background()
+	t.Setenv(ai.EnvProvider, "")
+	t.Setenv(ai.EnvAPIKey, "")
+
+	home := os.Getenv("HOME")
+	hooksPath := filepath.Join(home, ".gemini", "config", "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(hooksPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hooksPath, readSnippet(t, "antigravity/hooks.json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var jsonOut bytes.Buffer
+	if err := runDoctor(ctx, &jsonOut, false, "", true); err != nil {
+		t.Fatalf("runDoctor json: %v", err)
+	}
+	var rep doctorReport
+	if err := json.Unmarshal(jsonOut.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, jsonOut.String())
+	}
+	agy := findDoctorHarness(t, rep, "antigravity")
+	if !agy.Installed || !agy.MarkerFound || len(agy.Notes) != 0 {
+		t.Fatalf("clean antigravity report=%+v", agy)
+	}
+
+	// Drift a command and confirm doctor reports remediation.
+	drifted := strings.Replace(string(readSnippet(t, "antigravity/hooks.json")), "--event session_open", "--event activity", 1)
+	if err := os.WriteFile(hooksPath, []byte(drifted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jsonOut.Reset()
+	if err := runDoctor(ctx, &jsonOut, false, "", true); err != nil {
+		t.Fatalf("runDoctor drifted json: %v", err)
+	}
+	if err := json.Unmarshal(jsonOut.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal drifted: %v", err)
+	}
+	agy = findDoctorHarness(t, rep, "antigravity")
+	notes := strings.Join(agy.Notes, "\n")
+	if !agy.Installed || !strings.Contains(notes, "installed snippet drift") || !strings.Contains(notes, "acd setup --integrations=antigravity") {
+		t.Fatalf("drifted antigravity report=%+v", agy)
+	}
+}
+
 // TestDriftRemediation_OpenCodePiCanonicalPaths locks in that the
 // remediation hints surfaced by `acd doctor` for OpenCode and Pi point at
 // the canonical default hook paths (`~/.config/opencode/hook/hooks.yaml`
