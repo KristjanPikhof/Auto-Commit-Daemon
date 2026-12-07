@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -177,8 +178,15 @@ func homeShort(p string) string {
 	if err != nil || home == "" {
 		return p
 	}
+	home = filepath.Clean(home)
 	if p == home {
 		return "~"
+	}
+	if home == string(os.PathSeparator) {
+		if strings.HasPrefix(p, string(os.PathSeparator)) {
+			return "~" + p
+		}
+		return p
 	}
 	if strings.HasPrefix(p, home+string(os.PathSeparator)) {
 		return "~" + p[len(home):]

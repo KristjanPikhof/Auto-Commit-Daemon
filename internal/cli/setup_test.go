@@ -85,7 +85,7 @@ func snippetBody(t *testing.T, path string) string {
 }
 
 func TestFinishIntegrationHintsEmbeddedGuidance(t *testing.T) {
-	for _, harness := range []string{"claude-code", "codex", "cursor", "opencode", "pi", "shell"} {
+	for _, harness := range []string{"antigravity", "claude-code", "codex", "cursor", "opencode", "pi", "shell"} {
 		t.Run(harness, func(t *testing.T) {
 			readme := snippetBody(t, harness+"/README.md")
 			if !strings.Contains(readme, "../agent-guidance.md") || !strings.Contains(readme, "AGENTS.md") {
@@ -177,6 +177,10 @@ func TestSetup_JSONHarnessUninstallDocsCoverLifecycleCommands(t *testing.T) {
 		want []string
 	}{
 		{
+			path: "antigravity/uninstall.md",
+			want: []string{"acd internal integration event --harness antigravity", "~/.gemini/config/hooks.json"},
+		},
+		{
 			path: "claude-code/uninstall.md",
 			want: []string{"acd internal integration event --harness claude-code", "acd internal integration stdin-extract", "acd internal session open", "acd internal hint", "acd internal session close"},
 		},
@@ -222,6 +226,7 @@ func TestSetupHarnessOutput(t *testing.T) {
 		footer   string
 		jsonKeys []string
 	}{
+		{"antigravity", []string{"antigravity/hooks.json"}, "hooks.json", []string{"acd"}},
 		{"claude-code", []string{"claude-code/settings.snippet.json"}, "settings.json", []string{"hooks"}},
 		{"cursor", []string{"cursor/hooks.json"}, "hooks.json", []string{"version", "hooks"}},
 		{"codex", []string{"codex/hooks.json"}, "hooks.json", []string{"hooks"}},
@@ -378,6 +383,95 @@ func TestSetup_ClaudeCode_SessionStartFailSoft(t *testing.T) {
 	}
 	cmd := ss[0].Hooks[0].Command
 	assertUnifiedIntegrationEvent(t, "SessionStart", cmd, "claude-code", "session_open")
+}
+
+// --- antigravity ------------------------------------------------------------
+
+func TestSetup_Antigravity_RawRejectsInvalidJSON(t *testing.T) {
+	bad := []byte(`{"acd": {},}`)
+	withTemplatesFSOverride(t, map[string][]byte{"antigravity/hooks.json": bad})
+
+	out, stderr, err := runSetupCmd(t, "antigravity", "--raw")
+	if err == nil {
+		t.Fatalf("acd setup antigravity --raw with invalid template must return non-zero, got nil\nstdout:%s\nstderr:%s", out, stderr)
+	}
+	if out != "" {
+		t.Errorf("invalid JSON template must not emit body to stdout, got:\n%s", out)
+	}
+	for _, want := range []string{"antigravity/hooks.json", "not valid JSON", "byte offset"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr missing %q in:\n%s", want, stderr)
+		}
+	}
+}
+
+func TestSetup_Antigravity_HasCanonicalHookSchema(t *testing.T) {
+	raw, _, err := runSetupCmd(t, "antigravity", "--raw")
+	if err != nil {
+		t.Fatalf("acd setup antigravity --raw: %v", err)
+	}
+	assertTopLevelJSONKeys(t, []byte(raw), "acd")
+	var doc struct {
+		ACD struct {
+			SessionStart []struct {
+				Type    string `json:"type"`
+				Command string `json:"command"`
+				Timeout int    `json:"timeout"`
+			} `json:"SessionStart"`
+			PreToolUse  []json.RawMessage `json:"PreToolUse"`
+			PostToolUse []struct {
+				Matcher string `json:"matcher"`
+				Hooks   []struct {
+					Type    string `json:"type"`
+					Command string `json:"command"`
+					Timeout int    `json:"timeout"`
+				} `json:"hooks"`
+			} `json:"PostToolUse"`
+			Stop []struct {
+				Type    string `json:"type"`
+				Command string `json:"command"`
+				Timeout int    `json:"timeout"`
+			} `json:"Stop"`
+		} `json:"acd"`
+	}
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("parse antigravity JSON: %v\nraw:\n%s", err, raw)
+	}
+	if len(doc.ACD.PreToolUse) != 0 {
+		t.Errorf("PreToolUse must not be wired for antigravity so tool permission decisions are untouched")
+	}
+	if len(doc.ACD.SessionStart) == 0 {
+		t.Fatalf("SessionStart missing")
+	}
+	for i, h := range doc.ACD.SessionStart {
+		if h.Type != "command" || h.Timeout <= 0 {
+			t.Errorf("SessionStart[%d]: type=%q timeout=%d", i, h.Type, h.Timeout)
+		}
+		assertUnifiedIntegrationEvent(t, fmt.Sprintf("SessionStart[%d]", i), h.Command, "antigravity", "session_open")
+	}
+	if len(doc.ACD.PostToolUse) == 0 {
+		t.Fatalf("PostToolUse missing")
+	}
+	for i, g := range doc.ACD.PostToolUse {
+		if g.Matcher == "" || len(g.Hooks) == 0 {
+			t.Errorf("PostToolUse[%d]: matcher=%q hooks=%d", i, g.Matcher, len(g.Hooks))
+		}
+		for j, h := range g.Hooks {
+			if h.Type != "command" || h.Timeout <= 0 {
+				t.Errorf("PostToolUse[%d].hooks[%d]: type=%q timeout=%d", i, j, h.Type, h.Timeout)
+			}
+			assertActivityEvent(t, fmt.Sprintf("PostToolUse[%d].hooks[%d]", i, j), h.Command, "antigravity")
+		}
+	}
+	if len(doc.ACD.Stop) == 0 {
+		t.Fatalf("Stop missing")
+	}
+	for i, h := range doc.ACD.Stop {
+		if h.Type != "command" || h.Timeout <= 0 {
+			t.Errorf("Stop[%d]: type=%q timeout=%d", i, h.Type, h.Timeout)
+		}
+		assertActivityEvent(t, fmt.Sprintf("Stop[%d]", i), h.Command, "antigravity")
+	}
 }
 
 // --- cursor -----------------------------------------------------------------

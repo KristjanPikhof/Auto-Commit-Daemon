@@ -135,7 +135,8 @@ func textFileContains(path string, detector installDetector) bool {
 }
 
 var (
-	claudeCodeJSONDetector = orInstallDetector(
+	antigravityJSONDetector = jsonCommandSignatureDetector("acd internal integration event", "--harness antigravity")
+	claudeCodeJSONDetector  = orInstallDetector(
 		jsonCommandSignatureDetector("acd internal integration event", "--harness claude-code"),
 		jsonSignatureOrLegacyDetector("acd hook-stdin-extract", "--harness claude-code"),
 		jsonCommandSignatureDetector("acd internal integration stdin-extract", "--harness claude-code"))
@@ -165,6 +166,16 @@ var (
 )
 
 var knownHarnesses = []knownHarness{
+	{
+		name: "antigravity",
+		// Primary path is user-scoped ~/.gemini/config/hooks.json. Repo-local
+		// .agents/hooks.json is detected when manually configured in a git
+		// worktree, without ACD ever installing into repo-local files.
+		paths: []pathSpec{
+			{path: "~/.gemini/config/hooks.json", detector: antigravityJSONDetector},
+			{path: ".agents/hooks.json", detector: antigravityJSONDetector, repoLocal: true},
+		},
+	},
 	{
 		name: "claude-code",
 		paths: []pathSpec{

@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -59,9 +60,14 @@ type RemovalPlan struct {
 }
 
 var templateFiles = map[string]string{
+	"antigravity": "antigravity/hooks.json",
 	"claude-code": "claude-code/settings.snippet.json", "codex": "codex/hooks.json", "cursor": "cursor/hooks.json",
 	"opencode": "opencode/hooks.snippet.yaml", "pi": "pi/hooks.snippet.yaml",
 	"shell": "shell/zshrc.snippet.sh",
+}
+
+func usesNamedJSONHookGroups(name string) bool {
+	return name == "antigravity"
 }
 
 func BuildPlans(roots paths.Roots, selection string) ([]Plan, error) {
@@ -87,6 +93,13 @@ func BuildPlans(roots paths.Roots, selection string) ([]Plan, error) {
 		if err != nil {
 			return nil, err
 		}
+		if info, statErr := os.Lstat(target); statErr == nil {
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("integration: %s target is not a regular file: %s", name, target)
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, statErr
+		}
 		before, err := os.ReadFile(target)
 		if errors.Is(err, os.ErrNotExist) {
 			before = nil
@@ -97,7 +110,11 @@ func BuildPlans(roots paths.Roots, selection string) ([]Plan, error) {
 		var after []byte
 		if filepath.Ext(target) == ".json" {
 			format = "json"
-			after, err = mergeJSON(before, templateBody)
+			if usesNamedJSONHookGroups(name) {
+				after, err = mergeNamedJSON(before, templateBody)
+			} else {
+				after, err = mergeJSON(before, templateBody)
+			}
 		} else {
 			after, err = mergeText(before, templateBody, name)
 		}
@@ -120,7 +137,7 @@ func selectNames(selection string) ([]string, error) {
 		var names []string
 		for _, name := range adapter.Names() {
 			h, _ := adapter.Lookup(name)
-			if _, err := os.Stat(h.ConfigPath()); err == nil {
+			if info, err := os.Lstat(h.ConfigPath()); err == nil && info.Mode().IsRegular() {
 				names = append(names, name)
 			}
 		}
@@ -148,10 +165,12 @@ func selectNames(selection string) ([]string, error) {
 
 func mergeJSON(existing, templateBody []byte) ([]byte, error) {
 	var source map[string]any
-	if len(existing) == 0 {
+	if len(bytes.TrimSpace(existing)) == 0 {
 		source = map[string]any{}
 	} else if err := json.Unmarshal(existing, &source); err != nil {
 		return nil, fmt.Errorf("existing file is invalid JSON: %w", err)
+	} else if source == nil {
+		return nil, errors.New("existing file must be a JSON object")
 	}
 	var desired map[string]any
 	if err := json.Unmarshal(templateBody, &desired); err != nil {
@@ -201,6 +220,109 @@ func mergeJSON(existing, templateBody []byte) ([]byte, error) {
 		return nil, err
 	}
 	return append(body, '\n'), nil
+}
+
+// mergeNamedJSON merges harnesses whose hooks.json places named hook groups at
+// the top level (e.g. Antigravity's {"acd": { ... }}). Sibling named groups are
+// preserved verbatim; an existing entry under an ACD group key is replaced only
+// when it has not been disabled or extended with custom entries.
+func mergeNamedJSON(existing, templateBody []byte) ([]byte, error) {
+	var source map[string]any
+	if len(bytes.TrimSpace(existing)) == 0 {
+		source = map[string]any{}
+	} else if err := json.Unmarshal(existing, &source); err != nil {
+		return nil, fmt.Errorf("existing file is invalid JSON: %w", err)
+	} else if source == nil {
+		return nil, errors.New("existing file must be a JSON object")
+	}
+	var desired map[string]any
+	if err := json.Unmarshal(templateBody, &desired); err != nil {
+		return nil, err
+	}
+	for groupName, desiredGroup := range desired {
+		if existingGroup, exists := source[groupName]; exists {
+			if digestJSONValue(existingGroup) != digestJSONValue(desiredGroup) &&
+				!isReplaceableNamedACDGroup(existingGroup, desiredGroup) {
+				return nil, fmt.Errorf("ambiguous or user-modified entry under %q", groupName)
+			}
+		}
+		source[groupName] = desiredGroup
+	}
+	body, err := json.MarshalIndent(source, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(body, '\n'), nil
+}
+
+func isReplaceableNamedACDGroup(existingGroup, desiredGroup any) bool {
+	existingMap, ok := existingGroup.(map[string]any)
+	if !ok {
+		return false
+	}
+	desiredMap, ok := desiredGroup.(map[string]any)
+	if !ok {
+		return false
+	}
+	commandCount := 0
+	for key, raw := range existingMap {
+		if key == "enabled" {
+			enabled, ok := raw.(bool)
+			if !ok || !enabled {
+				return false
+			}
+			continue
+		}
+		if _, allowed := desiredMap[key]; !allowed {
+			return false
+		}
+		items, ok := raw.([]any)
+		if !ok {
+			return false
+		}
+		for _, item := range items {
+			entry, ok := item.(map[string]any)
+			if !ok {
+				return false
+			}
+			if nested, hasHooks := entry["hooks"]; hasHooks {
+				hooks, ok := nested.([]any)
+				if !ok || len(hooks) == 0 {
+					return false
+				}
+				for _, rawHook := range hooks {
+					if !isKnownACDCommandHandler(rawHook) {
+						return false
+					}
+					commandCount++
+				}
+			} else {
+				if !isKnownACDCommandHandler(entry) {
+					return false
+				}
+				commandCount++
+			}
+		}
+	}
+	return commandCount > 0
+}
+
+func isKnownACDCommandHandler(raw any) bool {
+	handler, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	if typ, hasType := handler["type"]; hasType {
+		s, ok := typ.(string)
+		if !ok || (s != "" && s != "command") {
+			return false
+		}
+	}
+	cmd, ok := handler["command"].(string)
+	if !ok || !knownACDCommand(cmd) {
+		return false
+	}
+	return true
 }
 
 func commandStrings(value any) []string {
@@ -377,6 +499,13 @@ func BuildRemovalPlans(ownershipPath string) ([]RemovalPlan, error) {
 	plans := make([]RemovalPlan, 0, len(targets))
 	for _, target := range targets {
 		owned := ownership.Entries[target]
+		if info, statErr := os.Lstat(target); statErr == nil {
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("integration: %s target is not a regular file: %s", owned.Name, target)
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, statErr
+		}
 		before, err := os.ReadFile(target)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -390,12 +519,20 @@ func BuildRemovalPlans(ownershipPath string) ([]RemovalPlan, error) {
 				return nil, fmt.Errorf("integration: legacy owned file was modified: %s", target)
 			}
 			if filepath.Ext(target) == ".json" {
-				after, err = removeLegacyJSON(before)
+				if usesNamedJSONHookGroups(owned.Name) {
+					after, err = removeLegacyNamedJSON(before)
+				} else {
+					after, err = removeLegacyJSON(before)
+				}
 			} else {
 				after, err = removeLegacyText(before, owned.Name)
 			}
 		} else if filepath.Ext(target) == ".json" {
-			after, err = removeJSON(before, owned.Elements)
+			if usesNamedJSONHookGroups(owned.Name) {
+				after, err = removeNamedJSON(before, owned.Elements)
+			} else {
+				after, err = removeJSON(before, owned.Elements)
+			}
 		} else {
 			after, err = removeText(before, owned.Name, owned.Elements)
 		}
@@ -497,6 +634,59 @@ func removeJSON(body []byte, owned []OwnedElement) ([]byte, error) {
 	return append(out, '\n'), nil
 }
 
+func removeLegacyNamedJSON(body []byte) ([]byte, error) {
+	var source map[string]any
+	if err := json.Unmarshal(body, &source); err != nil {
+		return nil, err
+	}
+	if source == nil {
+		return nil, errors.New("integration: owned JSON file must be a JSON object")
+	}
+	for groupName, raw := range source {
+		commands := commandStrings(raw)
+		if len(commands) == 0 {
+			continue
+		}
+		allOwned := true
+		for _, command := range commands {
+			if !strings.Contains(command, "acd internal ") {
+				allOwned = false
+				break
+			}
+		}
+		if allOwned {
+			delete(source, groupName)
+		}
+	}
+	out, err := json.MarshalIndent(source, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
+func removeNamedJSON(body []byte, owned []OwnedElement) ([]byte, error) {
+	var source map[string]any
+	if err := json.Unmarshal(body, &source); err != nil {
+		return nil, err
+	}
+	if source == nil {
+		return nil, errors.New("integration: owned JSON file must be a JSON object")
+	}
+	for _, element := range owned {
+		value, ok := source[element.Event]
+		if !ok || digestJSONValue(value) != element.Digest {
+			return nil, fmt.Errorf("integration: owned JSON entry %q was modified or removed", element.Event)
+		}
+		delete(source, element.Event)
+	}
+	out, err := json.MarshalIndent(source, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
 func removeText(body []byte, name string, owned []OwnedElement) ([]byte, error) {
 	start := "# >>> acd managed v1 " + name
 	end := "# <<< acd managed v1 " + name
@@ -522,6 +712,18 @@ func ownedElements(format string, templateBody []byte, name string) ([]OwnedElem
 		var document map[string]any
 		if err := json.Unmarshal(templateBody, &document); err != nil {
 			return nil, err
+		}
+		if usesNamedJSONHookGroups(name) {
+			groups := make([]string, 0, len(document))
+			for group := range document {
+				groups = append(groups, group)
+			}
+			sort.Strings(groups)
+			elements := make([]OwnedElement, 0, len(groups))
+			for _, group := range groups {
+				elements = append(elements, OwnedElement{Event: group, Digest: digestJSONValue(document[group])})
+			}
+			return elements, nil
 		}
 		hooks, _ := document["hooks"].(map[string]any)
 		var elements []OwnedElement

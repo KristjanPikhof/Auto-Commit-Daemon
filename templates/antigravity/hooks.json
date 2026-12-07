@@ -1,0 +1,30 @@
+{
+  "acd": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "timeout": 15,
+        "command": "bash -c 'acd internal integration event --harness antigravity --event session_open'"
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 15,
+            "command": "bash -c 'acd internal integration event --harness antigravity --event activity'"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "timeout": 5,
+        "command": "bash -c 'acd internal integration event --harness antigravity --event activity'"
+      }
+    ]
+  }
+}

@@ -24,6 +24,8 @@ import (
 func adapterHooks(t *testing.T, harness string) []hookSpec {
 	t.Helper()
 	switch harness {
+	case "antigravity":
+		return parseAntigravityHooksJSON(t, readSnippet(t, "antigravity/hooks.json"))
 	case "claude-code":
 		return parseClaudeCodeSnippet(t, readSnippet(t, "claude-code/settings.snippet.json"))
 	case "codex":
@@ -43,12 +45,12 @@ func adapterHooks(t *testing.T, harness string) []hookSpec {
 func adapterInvocation(env []string, bin, repo string) ([]string, string) {
 	env = prependPath(env, filepath.Dir(bin))
 	env = envWith(env, "CLAUDE_PROJECT_DIR="+repo, "OPENCODE_PROJECT_DIR="+repo, "PI_PROJECT_DIR="+repo)
-	payload := fmt.Sprintf(`{"session_id":"adapter","conversation_id":"adapter","cwd":%q,"workspace_roots":[%q]}`, repo, repo)
+	payload := fmt.Sprintf(`{"session_id":"adapter","conversation_id":"adapter","conversationId":"adapter","cwd":%q,"workspace_roots":[%q],"workspacePaths":[%q]}`, repo, repo, repo)
 	return env, payload
 }
 
 func TestAdapterE2E(t *testing.T) {
-	for _, harness := range []string{"claude-code", "codex", "cursor", "opencode", "pi", "shell"} {
+	for _, harness := range []string{"antigravity", "claude-code", "codex", "cursor", "opencode", "pi", "shell"} {
 		t.Run(harness, func(t *testing.T) {
 			f := newFinishFixture(t, "ACD_DISABLE_FSNOTIFY=1")
 			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -60,9 +62,15 @@ func TestAdapterE2E(t *testing.T) {
 				t.Fatalf("hook resolves unexpected binary: %+v want %s", resolved, f.Bin)
 			}
 			hookDir := f.Repo
+			wantStdout := ""
 			if harness == "cursor" {
 				installCursorHooks(t, envValue(env, "HOME"))
 				hookDir = filepath.Join(envValue(env, "HOME"), ".cursor")
+			}
+			if harness == "antigravity" {
+				installAntigravityHooks(t, envValue(env, "HOME"))
+				hookDir = filepath.Join(envValue(env, "HOME"), ".gemini", "config")
+				wantStdout = "{}\n"
 			}
 			for i, hook := range adapterHooks(t, harness) {
 				path := fmt.Sprintf("hook-%d.txt", i)
@@ -79,8 +87,8 @@ func TestAdapterE2E(t *testing.T) {
 				}
 				writeFile(t, filepath.Join(f.Repo, path), hook.Event+"\n")
 				result := runBash(t, ctx, env, payload, "cd "+shellQuote(hookDir)+" && "+hook.Command)
-				if result.ExitCode != 0 || result.Stdout != "" {
-					t.Fatalf("%s hook: %+v", hook.Event, result)
+				if result.ExitCode != 0 || result.Stdout != wantStdout {
+					t.Fatalf("%s hook: %+v want stdout %q", hook.Event, result, wantStdout)
 				}
 				after, err := strconv.ParseInt(sqliteScalar(t, f.DBPath, "SELECT value FROM daemon_meta WHERE key='protection.observation_epoch'"), 10, 64)
 				if err != nil || after <= before {
@@ -111,8 +119,8 @@ func TestAdapterE2E(t *testing.T) {
 			env, payload = adapterInvocation(f.Env, f.Bin, f.Repo)
 			for _, hook := range adapterHooks(t, harness) {
 				result := runBash(t, ctx, env, payload, "cd "+shellQuote(hookDir)+" && "+hook.Command)
-				if result.ExitCode != 0 || result.Stdout != "" {
-					t.Fatalf("disabled hook %+v", result)
+				if result.ExitCode != 0 || result.Stdout != wantStdout {
+					t.Fatalf("disabled hook %+v want stdout %q", result, wantStdout)
 				}
 			}
 			registry, err := central.Load(f.Roots)
@@ -131,7 +139,7 @@ func TestAdapterE2E(t *testing.T) {
 }
 
 func TestAdapterE2E_InactiveRepositoriesAreSilent(t *testing.T) {
-	for _, harness := range []string{"claude-code", "codex", "cursor", "opencode", "pi", "shell"} {
+	for _, harness := range []string{"antigravity", "claude-code", "codex", "cursor", "opencode", "pi", "shell"} {
 		for _, gitRepo := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/git=%t", harness, gitRepo), func(t *testing.T) {
 				repo := t.TempDir()
@@ -141,10 +149,14 @@ func TestAdapterE2E_InactiveRepositoriesAreSilent(t *testing.T) {
 				env, payload := adapterInvocation(withIsolatedHome(t), buildAcdBinary(t), repo)
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
+				wantStdout := ""
+				if harness == "antigravity" {
+					wantStdout = "{}\n"
+				}
 				for _, hook := range adapterHooks(t, harness) {
 					result := runBash(t, ctx, env, payload, "cd "+shellQuote(repo)+" && "+hook.Command)
-					if result.ExitCode != 0 || result.Stdout != "" {
-						t.Fatalf("inactive hook %+v", result)
+					if result.ExitCode != 0 || result.Stdout != wantStdout {
+						t.Fatalf("inactive hook %+v want stdout %q", result, wantStdout)
 					}
 				}
 				for _, path := range []string{filepath.Join(repo, ".git", "acd"), filepath.Join(envValue(env, "XDG_STATE_HOME"), "acd", "run", "supervisor.sock")} {
@@ -329,6 +341,62 @@ func parseCursorHooksJSON(t *testing.T, body string) []hookSpec {
 }
 
 // installCursorHooks copies the embedded hooks.json into isolated $HOME/.cursor.
+
+func parseAntigravityHooksJSON(t *testing.T, body string) []hookSpec {
+	t.Helper()
+	var doc struct {
+		ACD struct {
+			SessionStart []struct {
+				Command string `json:"command"`
+			} `json:"SessionStart"`
+			PostToolUse []struct {
+				Hooks []struct {
+					Command string `json:"command"`
+				} `json:"hooks"`
+			} `json:"PostToolUse"`
+			Stop []struct {
+				Command string `json:"command"`
+			} `json:"Stop"`
+		} `json:"acd"`
+	}
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
+		t.Fatalf("parse antigravity hooks.json: %v\nbody:\n%s", err, body)
+	}
+	var hooks []hookSpec
+	for _, h := range doc.ACD.SessionStart {
+		if h.Command != "" {
+			hooks = append(hooks, hookSpec{Event: "SessionStart", Command: h.Command})
+		}
+	}
+	for _, g := range doc.ACD.PostToolUse {
+		for _, h := range g.Hooks {
+			if h.Command != "" {
+				hooks = append(hooks, hookSpec{Event: "PostToolUse", Command: h.Command})
+			}
+		}
+	}
+	for _, h := range doc.ACD.Stop {
+		if h.Command != "" {
+			hooks = append(hooks, hookSpec{Event: "Stop", Command: h.Command})
+		}
+	}
+	if len(hooks) == 0 {
+		t.Fatalf("antigravity hooks.json snippet contained no commands:\n%s", body)
+	}
+	return hooks
+}
+
+func installAntigravityHooks(t *testing.T, home string) {
+	t.Helper()
+	configDir := filepath.Join(home, ".gemini", "config")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatalf("install antigravity hooks: mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "hooks.json"),
+		[]byte(readSnippet(t, "antigravity/hooks.json")), 0o600); err != nil {
+		t.Fatalf("install antigravity hooks: write hooks.json: %v", err)
+	}
+}
 
 func installCursorHooks(t *testing.T, home string) {
 	t.Helper()

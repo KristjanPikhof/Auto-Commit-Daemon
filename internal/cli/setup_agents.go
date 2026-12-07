@@ -41,36 +41,61 @@ var applySetupAgentsHooks = func(ctx context.Context, roots paths.Roots, plan in
 	})
 }
 
+func formatSupportedIntegrationsHelp() string {
+	var b strings.Builder
+	for _, name := range adapter.Names() {
+		harness, ok := adapter.Lookup(name)
+		if !ok {
+			continue
+		}
+		fmt.Fprintf(&b, "  %-11s  %s\n", name, homeShort(harness.ConfigPath()))
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func integrationsFlagUsage() string {
+	return fmt.Sprintf("Hook integrations: auto, none, or comma-separated list (%s)", strings.Join(adapter.Names(), ", "))
+}
+
 func newSetupAgentsCmd() *cobra.Command {
 	var options setupAgentsOptions
 	cmd := &cobra.Command{
 		Use: "agents", Short: "Set up coding-tool hooks and agent instructions",
-		Long: `Choose coding tools, review hook changes, and copy the ACD agent instructions.
-You can also add the instructions to a file you choose and enable protection
-for the current repository. Every change is previewed before confirmation.
+		Long: fmt.Sprintf(`Configure optional coding-tool hooks and ACD agent instructions.
+Every change is previewed before anything is written.
 
-In a terminal, the guide asks which tools and instruction file to use. Outside
-a terminal it prints a preview; --yes applies the selected options. --manual
-and --dry-run always leave files and protection unchanged.
+Supported hook integrations (--integrations):
+%s
 
-Hooks use the existing setup transaction, which can install or update the ACD
-runtime. Those changes appear in the preview too.`,
+Use --integrations=auto (default) to pick detected tools, none to skip hooks,
+or a comma-separated list from above. Tools not listed above do not need
+hooks: ACD still protects files through filesystem watching, and you can copy
+or install the ACD agent instructions with --integrations=none.
+
+How it runs:
+  Interactive terminal: prompts for tools, instruction file, and protection.
+  Non-terminal: prints a preview only; pass --yes to apply.
+  --dry-run / --manual: never modify files or protection.
+
+Hook changes run through the setup transaction and include any ACD runtime
+update in the preview.`, formatSupportedIntegrationsHelp()),
 		Example: `  acd setup agents
-  acd setup agents --manual
-  acd setup agents --integrations=codex --dry-run
+  acd setup agents --integrations=antigravity --dry-run
+  acd setup agents --integrations=antigravity --yes
   acd setup agents --integrations=codex --instructions-file=AGENTS.md --yes
-  acd setup agents --integrations=none --instructions-file=~/.codex/AGENTS.md --dry-run`,
+  acd setup agents --integrations=none --instructions-file=AGENTS.md --dry-run
+  acd setup agents --manual`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runSetupAgents(cmd, options)
 		},
 	}
-	cmd.Flags().StringVar(&options.Integrations, "integrations", "auto", "Tools: auto, none, or comma-separated names")
-	cmd.Flags().StringVar(&options.InstructionsFile, "instructions-file", "", "Instruction file to update; otherwise print the copy only")
-	cmd.Flags().BoolVar(&options.DryRun, "dry-run", false, "Preview without changing anything")
-	cmd.Flags().BoolVar(&options.Manual, "manual", false, "Print instructions and commands without changing anything")
-	cmd.Flags().BoolVar(&options.Yes, "yes", false, "Apply the displayed choices without a confirmation prompt")
-	cmd.Flags().BoolVar(&options.Protect, "protect", false, "Also enable protection for the selected repository")
+	cmd.Flags().StringVar(&options.Integrations, "integrations", "auto", integrationsFlagUsage())
+	cmd.Flags().StringVar(&options.InstructionsFile, "instructions-file", "", "Update this instruction file (omit to print copy-ready text only)")
+	cmd.Flags().BoolVar(&options.DryRun, "dry-run", false, "Preview changes without modifying anything")
+	cmd.Flags().BoolVar(&options.Manual, "manual", false, "Print copy-ready instructions and commands without changing anything")
+	cmd.Flags().BoolVar(&options.Yes, "yes", false, "Apply the previewed changes without prompting")
+	cmd.Flags().BoolVar(&options.Protect, "protect", false, "Also enable ACD protection for the selected repository")
 	return cmd
 }
 

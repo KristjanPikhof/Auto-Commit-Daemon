@@ -4,6 +4,13 @@
 
 ### Added
 
+- Antigravity harness integration (`acd setup --integrations=antigravity` and
+  `acd setup agents`) merges an ACD-owned `"acd"` hook group into
+  `~/.gemini/config/hooks.json` for `SessionStart`, `PostToolUse`, and `Stop`,
+  resolves repository paths from Antigravity's `cwd` and `workspacePaths` stdin
+  payload, returns `{}` JSON on stdout, and integrates with `acd doctor` and
+  `acd uninstall`.
+
 - `acd setup agents` guides tool selection, previews hook and runtime changes,
   and provides copy-ready commands and `AGENTS.md` instructions. Users can
   apply a marked instruction section to a chosen file and explicitly enable
@@ -17,6 +24,12 @@
   from approved redacted diffs within a persisted deadline.
 
 ### Changed
+
+- `acd setup -h` and `acd setup agents -h` list all supported hook integrations
+  and their target config paths, explain behavior for unlisted tools, and
+  normalize `HOME` when shortening paths. Integration setup previews reject
+  symlinked hook targets early, and `acd doctor --repo` detects repo-local
+  harness configs for the requested repository.
 
 - On macOS, Intent can verify a public HTTPS provider against the system CA
   bundle when the native verifier returns an internal error. Repositories

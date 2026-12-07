@@ -168,3 +168,120 @@ func TestShellIntegrationUsesOwnedZshBlock(t *testing.T) {
 		t.Fatalf("shell plan=%+v content=%s", plans, plans[0].Content)
 	}
 }
+
+func TestMergeNamedJSONPreservesSiblingGroupsAndIsIdempotent(t *testing.T) {
+	existing := []byte(`{"lint-checker":{"PostToolUse":[{"matcher":"run_command","hooks":[{"type":"command","command":"./scripts/lint.sh"}]}]}}`)
+	template := []byte(`{"acd":{"SessionStart":[{"type":"command","timeout":15,"command":"bash -c 'acd internal integration event --harness antigravity --event session_open'"}]}}`)
+	first, err := mergeNamedJSON(existing, template)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := mergeNamedJSON(first, template)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(first) != string(second) {
+		t.Fatalf("named JSON merge is not idempotent:\n%s\n%s", first, second)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(first, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["lint-checker"] == nil || decoded["acd"] == nil {
+		t.Fatalf("merged=%s", first)
+	}
+}
+
+func TestMergeNamedJSONRejectsUserModifiedACDGroup(t *testing.T) {
+	template := []byte(`{"acd":{"SessionStart":[{"type":"command","command":"acd internal integration event --harness antigravity --event session_open"}]}}`)
+	for _, existing := range []string{
+		`null`,
+		`{"acd":{"SessionStart":[{"type":"command","command":"echo custom"}]}}`,
+		`{"acd":{"enabled":false,"SessionStart":[{"type":"command","command":"acd internal integration event --harness antigravity --event session_open"}]}}`,
+		`{"acd":{"SessionStart":[{"type":"command","command":"acd internal integration event --harness antigravity --event session_open"}],"PreInvocation":[{"type":"command","command":"acd internal integration event --harness antigravity --event activity"}]}}`,
+		`{"acd":{"SessionStart":[{"type":"http","url":"https://example.com"}]}}`,
+		`{"acd":{}}`,
+		`{"acd":"not-an-object"}`,
+	} {
+		if _, err := mergeNamedJSON([]byte(existing), template); err == nil {
+			t.Fatalf("expected error for existing=%s", existing)
+		}
+	}
+
+	// Whitespace-only existing file and upgrade of recognized ACD commands succeed.
+	if merged, err := mergeNamedJSON([]byte("  \n"), template); err != nil || !strings.Contains(string(merged), `"acd"`) {
+		t.Fatalf("whitespace merge=%s err=%v", merged, err)
+	}
+	older := []byte(`{"acd":{"SessionStart":[{"type":"command","command":"acd internal integration event --harness antigravity --event activity"}]}}`)
+	if merged, err := mergeNamedJSON(older, template); err != nil || !strings.Contains(string(merged), `--event session_open`) {
+		t.Fatalf("upgrade merge=%s err=%v", merged, err)
+	}
+}
+
+func TestBuildPlansRejectsSymlinkTargetAndAutoSkipsSymlinks(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	realTarget := filepath.Join(t.TempDir(), "real-hooks.json")
+	if err := os.WriteFile(realTarget, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hooksPath := filepath.Join(home, ".gemini", "config", "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(hooksPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realTarget, hooksPath); err != nil {
+		t.Fatal(err)
+	}
+	if plans, err := BuildPlans(paths.Roots{}, "auto"); err != nil || len(plans) != 0 {
+		t.Fatalf("auto selection should skip symlinked hooks.json: plans=%+v err=%v", plans, err)
+	}
+	if _, err := BuildPlans(paths.Roots{}, "antigravity"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("explicit selection should reject symlink target early: err=%v", err)
+	}
+}
+
+func TestRemovalNamedJSONPreservesAddedSiblingAndRejectsModifiedACD(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "hooks.json")
+	ownership := filepath.Join(dir, "integrations.json")
+	template := []byte(`{"acd":{"SessionStart":[{"type":"command","command":"acd internal integration event --harness antigravity --event session_open"}]}}`)
+	installed, err := mergeNamedJSON([]byte(`{"lint-checker":{"Stop":[{"type":"command","command":"./lint.sh"}]}}`), template)
+	if err != nil {
+		t.Fatal(err)
+	}
+	elements, err := ownedElements("json", template, "antigravity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, installed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteOwnership(ownership, []Plan{{Name: "antigravity", Target: target, Format: "json", AfterDigest: digest(installed), Owned: elements}}); err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(installed, &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc["formatter"] = map[string]any{"Stop": []any{map[string]any{"type": "command", "command": "./fmt.sh"}}}
+	withSibling, _ := json.MarshalIndent(doc, "", "  ")
+	if err := os.WriteFile(target, append(withSibling, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plans, err := BuildRemovalPlans(ownership)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plans) != 1 || strings.Contains(string(plans[0].Content), `"acd"`) ||
+		!strings.Contains(string(plans[0].Content), `"lint-checker"`) || !strings.Contains(string(plans[0].Content), `"formatter"`) {
+		t.Fatalf("removal plan=%+v content=%s", plans, plans[0].Content)
+	}
+
+	modified := strings.Replace(string(withSibling), "session_open", "activity", 1)
+	if err := os.WriteFile(target, []byte(modified), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BuildRemovalPlans(ownership); err == nil || !strings.Contains(err.Error(), "modified or removed") {
+		t.Fatalf("modified named group error=%v", err)
+	}
+}

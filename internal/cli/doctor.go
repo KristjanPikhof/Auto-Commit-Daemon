@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -213,7 +214,6 @@ func collectDoctorReport(ctx context.Context) (doctorReport, error) {
 	rep.SafeIgnoreEnv = os.Getenv(state.EnvSafeIgnore)
 	rep.SafeIgnoreExtraEnv = os.Getenv(state.EnvSafeIgnoreExtra)
 	rep.SafeIgnoreActive = state.SafeIgnorePatterns()
-	rep.Harnesses = collectDoctorHarnesses()
 
 	roots, err := paths.Resolve()
 	if err != nil {
@@ -225,6 +225,7 @@ func collectDoctorReport(ctx context.Context) (doctorReport, error) {
 			target = wt.Root
 		}
 	}
+	rep.Harnesses = collectDoctorHarnesses(target)
 	if target != "" {
 		rep.AI = collectDoctorAIForRepo(ctx, roots, target)
 	} else {
@@ -295,10 +296,10 @@ func collectDoctorAIForRepo(ctx context.Context, roots paths.Roots, repo string)
 	return doctorAIReport{Provider: provider, Notes: []string{"Credentials are checked by an explicit Intent finish or connection test."}}
 }
 
-func collectDoctorHarnesses() []doctorHarnessReport {
+func collectDoctorHarnesses(targetDir string) []doctorHarnessReport {
 	detected := map[string]bool{}
 	matched := map[string]string{}
-	for _, h := range adapter.DetectInstalled() {
+	for _, h := range adapter.DetectInstalledFromDir(targetDir) {
 		detected[h.Name()] = true
 		if mp, ok := h.MatchedPath(); ok {
 			matched[h.Name()] = mp
@@ -349,6 +350,11 @@ func collectDoctorHarnesses() []doctorHarnessReport {
 				if note := scanHookBodyDriftAt(name, driftBody, hr.MatchedPath); note != "" {
 					hr.Notes = append(hr.Notes, note)
 				}
+				if name == "antigravity" {
+					if note := antigravityDisabledHookNote(driftBody); note != "" {
+						hr.Notes = append(hr.Notes, note)
+					}
+				}
 			}
 		case errors.Is(err, os.ErrNotExist):
 			if detected[name] {
@@ -360,6 +366,11 @@ func collectDoctorHarnesses() []doctorHarnessReport {
 						matchedBodyPath = hr.MatchedPath
 						if note := scanHookBodyDriftAt(name, mb, hr.MatchedPath); note != "" {
 							hr.Notes = append(hr.Notes, note)
+						}
+						if name == "antigravity" {
+							if note := antigravityDisabledHookNote(mb); note != "" {
+								hr.Notes = append(hr.Notes, note)
+							}
 						}
 					}
 				}
@@ -384,6 +395,11 @@ func collectDoctorHarnesses() []doctorHarnessReport {
 						matchedBodyPath = hr.MatchedPath
 						if note := scanHookBodyDriftAt(name, mb, hr.MatchedPath); note != "" {
 							hr.Notes = append(hr.Notes, note)
+						}
+						if name == "antigravity" {
+							if note := antigravityDisabledHookNote(mb); note != "" {
+								hr.Notes = append(hr.Notes, note)
+							}
 						}
 					}
 				}
@@ -434,6 +450,7 @@ func codexLegacyJSONManagedKeyNote(path string) string {
 // destructive) form first, then the full-overwrite form as an alternative so
 // users with custom hooks are not surprised by silent config loss.
 var driftRemediationCommands = map[string]string{
+	"antigravity": "acd setup --integrations=antigravity",
 	"claude-code": "acd setup --integrations=claude-code",
 	"codex":       "acd setup --integrations=codex",
 	"cursor":      "acd setup --integrations=cursor",
@@ -446,6 +463,8 @@ var driftRemediationCommands = map[string]string{
 func scanHookBodyDriftAt(name string, body []byte, matchedPath string) string {
 	var stale int
 	switch name {
+	case "antigravity":
+		stale = countAntigravityStaleLifecycleCommands(body)
 	case "claude-code", "codex":
 		stale = countJSONActiveHookDrift(name, body)
 	case "cursor":
@@ -475,6 +494,14 @@ func scanHookBodyDriftAt(name string, body []byte, matchedPath string) string {
 		return fmt.Sprintf("installed snippet drift: %d lifecycle hook(s) missing the canonical command; reinstall via acd setup %s --raw", stale, name)
 	}
 	return fmt.Sprintf("installed snippet drift: %d lifecycle hook(s) missing the canonical command; reinstall via %s", stale, cmd)
+}
+
+// antigravityLifecycleEvents maps Antigravity hook events to the normalized
+// integration event each command must invoke.
+var antigravityLifecycleEvents = map[string]string{
+	"SessionStart": "session_open",
+	"PostToolUse":  "activity",
+	"Stop":         "activity",
 }
 
 // cursorLifecycleEvents maps Cursor hook events to the normalized integration
@@ -561,6 +588,176 @@ func codexStopHasSoftBoundary(command string) bool {
 	return false
 }
 
+type parsedAntigravityHookGroup struct {
+	commands map[string][]string
+	disabled bool
+}
+
+func antigravityDisabledHookNote(body []byte) string {
+	group, ok := extractAntigravityHookGroup(body)
+	if !ok || !group.disabled {
+		return ""
+	}
+	return `antigravity hook group is disabled ("enabled": false); set "enabled": true or remove "enabled" to re-enable ACD hooks`
+}
+
+func countAntigravityStaleLifecycleCommands(body []byte) int {
+	byEvent, ok := extractAntigravityHookCommandsByEvent(body)
+	if !ok {
+		return 0
+	}
+	stale := 0
+	for event, want := range antigravityLifecycleEvents {
+		cmds := byEvent[event]
+		if len(cmds) == 0 {
+			stale++
+			continue
+		}
+		for _, cmd := range cmds {
+			if !integrationEventCommandOK("antigravity", want, cmd) {
+				stale++
+			}
+		}
+	}
+	return stale
+}
+
+func extractAntigravityHookCommandsByEvent(body []byte) (map[string][]string, bool) {
+	group, ok := extractAntigravityHookGroup(body)
+	if !ok {
+		return nil, false
+	}
+	return group.commands, true
+}
+
+func extractAntigravityHookGroup(body []byte) (parsedAntigravityHookGroup, bool) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		return parsedAntigravityHookGroup{}, false
+	}
+	if len(top) == 0 {
+		return parsedAntigravityHookGroup{commands: map[string][]string{}}, true
+	}
+	if raw, ok := top["acd"]; ok {
+		group, ok := parseAntigravityHookGroup(raw)
+		if ok && (antigravityGroupContainsACD(group.commands) || !anyOtherAntigravityGroupContainsACD(top)) {
+			return group, true
+		}
+		if !ok && !anyOtherAntigravityGroupContainsACD(top) {
+			return parsedAntigravityHookGroup{commands: map[string][]string{}}, true
+		}
+	}
+	names := make([]string, 0, len(top))
+	for name := range top {
+		if name != "acd" {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	out := parsedAntigravityHookGroup{commands: make(map[string][]string)}
+	matchedGroups := 0
+	disabledGroups := 0
+	for _, name := range names {
+		group, ok := parseAntigravityHookGroup(top[name])
+		if !ok || !antigravityGroupContainsACD(group.commands) {
+			continue
+		}
+		matchedGroups++
+		if group.disabled {
+			disabledGroups++
+		}
+		for event, cmds := range group.commands {
+			for _, cmd := range cmds {
+				if isAntigravityACDCommand(cmd) {
+					out.commands[event] = append(out.commands[event], cmd)
+				}
+			}
+		}
+	}
+	if matchedGroups > 0 && disabledGroups == matchedGroups {
+		out.disabled = true
+	}
+	return out, true
+}
+
+func anyOtherAntigravityGroupContainsACD(top map[string]json.RawMessage) bool {
+	for name, raw := range top {
+		if name == "acd" {
+			continue
+		}
+		if group, ok := parseAntigravityHookGroup(raw); ok && antigravityGroupContainsACD(group.commands) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseAntigravityHookGroup(raw json.RawMessage) (parsedAntigravityHookGroup, bool) {
+	var group map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &group); err != nil {
+		return parsedAntigravityHookGroup{}, false
+	}
+	out := parsedAntigravityHookGroup{commands: make(map[string][]string)}
+	if enabledRaw, ok := group["enabled"]; ok {
+		var enabled bool
+		if err := json.Unmarshal(enabledRaw, &enabled); err == nil && !enabled {
+			out.disabled = true
+		}
+	}
+	for event, evRaw := range group {
+		if event == "enabled" {
+			continue
+		}
+		var items []json.RawMessage
+		if err := json.Unmarshal(evRaw, &items); err != nil {
+			continue
+		}
+		grouped := event == "PreToolUse" || event == "PostToolUse"
+		for _, item := range items {
+			var entry struct {
+				Command string `json:"command"`
+				Hooks   []struct {
+					Command string `json:"command"`
+				} `json:"hooks"`
+			}
+			if err := json.Unmarshal(item, &entry); err != nil {
+				continue
+			}
+			if grouped {
+				for _, h := range entry.Hooks {
+					if c := strings.TrimSpace(h.Command); c != "" {
+						out.commands[event] = append(out.commands[event], c)
+					}
+				}
+			} else if c := strings.TrimSpace(entry.Command); c != "" {
+				out.commands[event] = append(out.commands[event], c)
+			}
+		}
+	}
+	return out, true
+}
+
+func antigravityGroupContainsACD(group map[string][]string) bool {
+	for _, cmds := range group {
+		for _, cmd := range cmds {
+			if isAntigravityACDCommand(cmd) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isAntigravityACDCommand(cmd string) bool {
+	return strings.Contains(cmd, "acd internal ") ||
+		strings.Contains(cmd, "acd start") ||
+		strings.Contains(cmd, "acd wake") ||
+		strings.Contains(cmd, "acd stop") ||
+		strings.Contains(cmd, "acd flush") ||
+		strings.Contains(cmd, "acd touch") ||
+		strings.Contains(cmd, "acd hook-")
+}
+
 func countCursorStaleLifecycleCommands(body []byte) int {
 	byEvent, ok := extractCursorHookCommandsByEvent(body)
 	if !ok {
@@ -638,6 +835,12 @@ func extractCursorHookCommandsByEvent(body []byte) (map[string][]string, bool) {
 // tool.after.* and concatenate the `bash: |` block bodies.
 func extractActiveHookBodies(name string, body []byte) []string {
 	switch name {
+	case "antigravity":
+		byEvent, ok := extractAntigravityHookCommandsByEvent(body)
+		if !ok {
+			return nil
+		}
+		return byEvent["PostToolUse"]
 	case "claude-code", "codex":
 		return extractJSONHookBodies(body, []string{"PreToolUse", "PostToolUse"})
 	case "cursor":

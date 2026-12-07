@@ -377,3 +377,146 @@ func pathExists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
 }
+
+func TestAntigravityIntegrationEventResolvesPathsAndEmitsJSON(t *testing.T) {
+	_ = withIsolatedHome(t)
+	nonGit := t.TempDir()
+	repoA := makeUnregisteredStartRepo(t)
+	repoB := makeUnregisteredStartRepo(t)
+	subB := filepath.Join(repoB, "pkg", "sub")
+	if err := os.MkdirAll(subB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Antigravity launching the hook from ~/.gemini/config (non-git CWD).
+	t.Chdir(nonGit)
+
+	// 1. cwd inside a git worktree takes precedence over earlier workspacePaths.
+	var gotRepo string
+	var out bytes.Buffer
+	sender := func(_ context.Context, repo string) error {
+		gotRepo = repo
+		return nil
+	}
+	payload := `{"conversationId":"conv-1","cwd":"` + filepath.ToSlash(subB) + `","workspacePaths":["` + filepath.ToSlash(repoA) + `","` + filepath.ToSlash(repoB) + `"],"hookEventName":"PostToolUse"}`
+	if err := runIntegrationEventWithOutput(t.Context(), strings.NewReader(payload), &out, integrationEvent{Harness: "antigravity", Kind: "activity"}, sender); err != nil {
+		t.Fatal(err)
+	}
+	if !central.SameRepoPath(gotRepo, repoB) {
+		t.Fatalf("gotRepo=%q want %q", gotRepo, repoB)
+	}
+	if out.String() != "{}\n" {
+		t.Fatalf("stdout=%q want %q", out.String(), "{}\n")
+	}
+
+	// 2. When cwd is omitted (e.g. SessionStart), falls back to first git root in workspacePaths.
+	gotRepo = ""
+	out.Reset()
+	sessionPayload := `{"conversationId":"conv-1","workspacePaths":["` + filepath.ToSlash(nonGit) + `","` + filepath.ToSlash(repoA) + `"],"hookEventName":"SessionStart"}`
+	if err := runIntegrationEventWithOutput(t.Context(), strings.NewReader(sessionPayload), &out, integrationEvent{Harness: "antigravity", Kind: "session_open"}, sender); err != nil {
+		t.Fatal(err)
+	}
+	if !central.SameRepoPath(gotRepo, repoA) {
+		t.Fatalf("gotRepo=%q want %q", gotRepo, repoA)
+	}
+	if out.String() != "{}\n" {
+		t.Fatalf("stdout=%q want %q", out.String(), "{}\n")
+	}
+
+	// 3. Malformed payload fails open, still emits valid JSON on stdout, and logs only on session_open.
+	senderCalls := 0
+	countingSender := func(context.Context, string) error {
+		senderCalls++
+		return nil
+	}
+	for _, bad := range []string{`{"workspacePaths":"not-an-array"}`, `{"workspacePaths":["bad\npath"]}`} {
+		out.Reset()
+		if err := runIntegrationEventWithOutput(t.Context(), strings.NewReader(bad), &out, integrationEvent{Harness: "antigravity", Kind: "activity"}, countingSender); err != nil {
+			t.Fatalf("bad payload escaped: %v", err)
+		}
+		if out.String() != "{}\n" {
+			t.Fatalf("malformed activity stdout=%q want %q", out.String(), "{}\n")
+		}
+	}
+	if senderCalls != 0 || pathExists(harnessHookLogPath("antigravity")) {
+		t.Fatalf("senderCalls=%d logExists=%v", senderCalls, pathExists(harnessHookLogPath("antigravity")))
+	}
+	out.Reset()
+	if err := runIntegrationEventWithOutput(t.Context(), strings.NewReader(`{"workspacePaths":42}`), &out, integrationEvent{Harness: "antigravity", Kind: "session_open"}, countingSender); err != nil {
+		t.Fatalf("bad session_open escaped: %v", err)
+	}
+	if out.String() != "{}\n" || !pathExists(harnessHookLogPath("antigravity")) {
+		t.Fatalf("session_open stdout=%q logExists=%v", out.String(), pathExists(harnessHookLogPath("antigravity")))
+	}
+
+	// 4. Non-antigravity harnesses stay silent on stdout.
+	out.Reset()
+	if err := runIntegrationEventWithOutput(t.Context(), strings.NewReader(`{"cwd":"`+filepath.ToSlash(repoA)+`"}`), &out, integrationEvent{Harness: "codex", Kind: "activity"}, sender); err != nil {
+		t.Fatal(err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("codex emitted unexpected stdout: %q", out.String())
+	}
+
+	// 5. Whitespace-only cwd and non-git cwd fall back to workspacePaths; symlinked cwd resolves cleanly.
+	for _, tc := range []struct {
+		name    string
+		payload string
+		want    string
+	}{
+		{
+			name:    "whitespace cwd falls back to workspacePaths",
+			payload: `{"cwd":"   ","workspacePaths":["` + filepath.ToSlash(repoA) + `"]}`,
+			want:    repoA,
+		},
+		{
+			name:    "non-git cwd falls back to workspacePaths",
+			payload: `{"cwd":"` + filepath.ToSlash(nonGit) + `","workspacePaths":["` + filepath.ToSlash(repoA) + `"]}`,
+			want:    repoA,
+		},
+	} {
+		gotRepo = ""
+		out.Reset()
+		if err := runIntegrationEventWithOutput(t.Context(), strings.NewReader(tc.payload), &out, integrationEvent{Harness: "antigravity", Kind: "activity"}, sender); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !central.SameRepoPath(gotRepo, tc.want) || out.String() != "{}\n" {
+			t.Fatalf("%s: gotRepo=%q want %q stdout=%q", tc.name, gotRepo, tc.want, out.String())
+		}
+	}
+
+	// 6. Empty stdin and JSON null fail open and still emit valid JSON stdout.
+	for _, empty := range []string{"", "null"} {
+		out.Reset()
+		if err := runIntegrationEventWithOutput(t.Context(), strings.NewReader(empty), &out, integrationEvent{Harness: "antigravity", Kind: "activity"}, countingSender); err != nil {
+			t.Fatalf("empty/null %q escaped: %v", empty, err)
+		}
+		if out.String() != "{}\n" {
+			t.Fatalf("empty/null %q stdout=%q want %q", empty, out.String(), "{}\n")
+		}
+	}
+
+	// 7. Explicit --repo skips stdin and still emits {} on stdout.
+	gotRepo = ""
+	out.Reset()
+	if err := runIntegrationEventWithOutput(t.Context(), strings.NewReader(""), &out, integrationEvent{Harness: "antigravity", Kind: "activity", Repo: repoA}, sender); err != nil {
+		t.Fatal(err)
+	}
+	if gotRepo != repoA || out.String() != "{}\n" {
+		t.Fatalf("explicit --repo gotRepo=%q stdout=%q", gotRepo, out.String())
+	}
+
+	// 8. Cobra entrypoint writes {} to stdout on inactive non-git repo.
+	var cmdOut bytes.Buffer
+	cmd := newRootCmd()
+	cmd.SetIn(strings.NewReader(`{"cwd":"` + filepath.ToSlash(nonGit) + `","workspacePaths":["` + filepath.ToSlash(nonGit) + `"]}`))
+	cmd.SetOut(&cmdOut)
+	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetArgs([]string{"internal", "integration", "event", "--harness", "antigravity", "--event", "activity"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("cobra antigravity event: %v", err)
+	}
+	if cmdOut.String() != "{}\n" {
+		t.Fatalf("cobra stdout=%q want %q", cmdOut.String(), "{}\n")
+	}
+}
