@@ -18,6 +18,10 @@
 
 ### Changed
 
+- On macOS, Intent can verify a public HTTPS provider against the system CA
+  bundle when the native verifier returns an internal error. Repositories
+  no longer need a separate CA file for this failure.
+
 - On macOS, reading a protected file during a scan no longer schedules
   another scan when only the file’s access time changed.
 
