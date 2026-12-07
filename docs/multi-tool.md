@@ -29,6 +29,7 @@ acd setup agents
 acd setup agents --manual
 acd setup agents --integrations=codex --instructions-file=AGENTS.md --dry-run
 acd setup agents --integrations=codex --instructions-file=AGENTS.md --yes
+acd setup --integrations=antigravity
 ~~~
 
 The guide prints copy-ready commands at every preview. `--manual` and

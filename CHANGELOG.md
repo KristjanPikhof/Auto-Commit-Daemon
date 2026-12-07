@@ -4,6 +4,13 @@
 
 ### Added
 
+- Antigravity harness integration (`acd setup --integrations=antigravity` and
+  `acd setup agents`) merges an ACD-owned `"acd"` hook group into
+  `~/.gemini/config/hooks.json` for `SessionStart`, `PostToolUse`, and `Stop`,
+  resolves repository paths from Antigravity's `cwd` and `workspacePaths` stdin
+  payload, returns `{}` JSON on stdout, and integrates with `acd doctor` and
+  `acd uninstall`.
+
 - `acd setup agents` guides tool selection, previews hook and runtime changes,
   and provides copy-ready commands and `AGENTS.md` instructions. Users can
   apply a marked instruction section to a chosen file and explicitly enable
